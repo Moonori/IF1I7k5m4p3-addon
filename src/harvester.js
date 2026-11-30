@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadCatalog, shuffle } from './catalog/index.js';
 import { verifyPortal, getLiveStreams, streamUrl } from './portals.js';
-import { getSecret } from './proxy.js';
+import { getSecret } from './secret.js';
 import {
   isF1Channel, channelPriority, languageOf, tagsOf, isAlive, mapLimited,
 } from './matching.js';
@@ -60,8 +60,8 @@ const EMPTY_STATE = () => ({
 
 // Portal credentials (and the stream URLs that embed them) must survive a
 // restart so cached feeds keep working, but they must not sit on disk in plain
-// text. The state file is encrypted with a key derived from the instance's
-// proxy secret (env vars / the 0600 secret file).
+// text. The state file is encrypted with a key derived from the instance
+// secret (env vars / the 0600 secret file).
 const STATE_KEY = crypto.createHash('sha256')
   .update(`f1-harvest:${getSecret()}`)
   .digest();

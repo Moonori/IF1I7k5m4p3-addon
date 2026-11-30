@@ -34,7 +34,6 @@ const { encodeConfig, parseConfig } = await import('../src/config.js');
 const { parseScoreboard } = await import('../src/espn.js');
 const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/catalog/cloudvault.js');
 const { extractPortals } = await import('../src/catalog/reddit.js');
-const { signUrl, verifyToken } = await import('../src/proxy.js');
 const { buildStream } = await import('../src/format.js');
 const portals = await import('../src/portals.js');
 const { encryptState, decryptState } = await import('../src/harvester.js');
@@ -160,7 +159,7 @@ await test('XMLTV parser (times, CDATA, lang)', () => {
 await test('config encode/parse round trip', () => {
   const cfg = {
     autoDiscover: true, redditCatalog: false, englishOnly: true, strictEnglish: false,
-    epg: true, probe: false, proxy: false, maxStreams: 12, firstRunWaitMs: 0,
+    epg: true, probe: false, maxStreams: 12, firstRunWaitMs: 0,
     pastHours: 6, aheadDays: 14,
     xtreamUrl: 'http://p:8080', xtreamUser: 'u1', xtreamPass: 'pw', m3uUrl: '', xmltvUrl: '',
   };
@@ -168,7 +167,6 @@ await test('config encode/parse round trip', () => {
   assert.equal(back.xtreamUrl, 'http://p:8080');
   assert.equal(back.xtreamUser, 'u1');
   assert.equal(back.probe, false);
-  assert.equal(back.proxy, false);
   assert.equal(back.maxStreams, 12);
 });
 await test('config: default works, auto-off without a source is invalid', () => {
@@ -177,20 +175,11 @@ await test('config: default works, auto-off without a source is invalid', () => 
   assert.ok(parseConfig(encodeConfig({ autoDiscover: false, m3uUrl: 'http://x/y.m3u' })));
 });
 
-// ── unit: proxy signing ──
-await test('proxy tokens round-trip and reject tampering', () => {
-  const url = 'http://example.com/live/u/p/1.ts';
-  const token = signUrl(url);
-  assert.equal(verifyToken(token), url);
-  assert.equal(verifyToken(token.slice(0, -1) + (token.endsWith('a') ? 'b' : 'a')), null);
-  assert.equal(verifyToken('not-a-token'), null);
-});
-
-// ── unit: proxy hardening ──
-await test('proxy: PROXY_SECRET_FILE cannot escape the working directory', () => {
-  const entry = pathToFileURL(path.resolve('src/proxy.js')).href;
+// ── unit: instance secret ──
+await test('secret: F1_SECRET_FILE cannot escape the working directory', () => {
+  const entry = pathToFileURL(path.resolve('src/secret.js')).href;
   const res = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(entry)})`], {
-    env: { ...process.env, PROXY_SECRET_FILE: path.join(os.tmpdir(), 'f1-outside-secret') },
+    env: { ...process.env, F1_SECRET_FILE: path.join(os.tmpdir(), 'f1-outside-secret') },
     encoding: 'utf8',
   });
   assert.notEqual(res.status, 0, 'process should refuse a secret path outside cwd');
@@ -373,13 +362,11 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     autoDiscover: false,
     m3uUrl: `http://127.0.0.1:${FIXTURE_PORT}/m3u.m3u`,
     xmltvUrl: `http://127.0.0.1:${FIXTURE_PORT}/epg.xml`,
-    englishOnly: true, probe: true, proxy: false, pastHours: 6, aheadDays: 14,
+    englishOnly: true, probe: true, pastHours: 6, aheadDays: 14,
   });
   const { child, logs } = spawnServer({
     PORT: String(PORT),
     F1_AUTO_START: '0',
-    ALLOW_PRIVATE_STREAMS: '1',
-    PROXY_SECRET: 'test-secret',
   });
   try {
     await wait(900);
@@ -439,7 +426,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
 });
 
 // ── end-to-end: automatic catalog + portal ──
-await test('end-to-end: auto discovery → harvest → English F1 stream → proxy', async () => {
+await test('end-to-end: auto discovery → harvest → direct English F1 stream', async () => {
   const b64 = (s) => Buffer.from(s, 'utf8').toString('base64');
   const epgStart = Math.floor(Date.parse('2026-12-06T12:30:00Z') / 1000);
   const epgStop = Math.floor(Date.parse('2026-12-06T16:00:00Z') / 1000);
@@ -497,8 +484,6 @@ await test('end-to-end: auto discovery → harvest → English F1 stream → pro
     F1_MAX_PER_PORTAL: '10',
     F1_REFRESH_MS: '600000',
     F1_AUTO_START: '1',
-    ALLOW_PRIVATE_STREAMS: '1',
-    PROXY_SECRET: 'test-secret',
   });
   try {
     const base = `http://127.0.0.1:${AUTO_PORT}`;
@@ -515,15 +500,15 @@ await test('end-to-end: auto discovery → harvest → English F1 stream → pro
     assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
     assert.ok(!names.includes('beIN SPORTS 2'), 'Arabic feed should be filtered');
     assert.ok(!names.includes('CNN'), 'non-F1 feed should be filtered');
-    // First stream is the info dummy; find the first real proxied stream
-    const firstReal = str.streams.find((s) => s.url.includes('/proxy/'));
-    assert.ok(firstReal, 'no proxied stream found');
-    assert.ok(firstReal.url.includes('/proxy/'), 'stream should use the signed proxy');
+    // First stream is the info dummy; the real ones point straight at the portal.
+    const firstReal = str.streams.find((s) => s.url.startsWith('http://127.0.0.1:'));
+    assert.ok(firstReal, 'no direct stream URL found');
+    assert.ok(firstReal.url.includes('/live/u/p/'), `unexpected stream URL: ${firstReal.url}`);
 
-    const proxied = await fetch(firstReal.url);
-    assert.equal(proxied.status, 200);
-    const body = Buffer.from(await proxied.arrayBuffer());
-    assert.equal(body[0], 0x47, 'proxy should relay MPEG-TS bytes');
+    const direct = await fetch(firstReal.url);
+    assert.equal(direct.status, 200);
+    const body = Buffer.from(await direct.arrayBuffer());
+    assert.equal(body[0], 0x47, 'stream should serve MPEG-TS bytes directly');
   } finally {
     child.kill();
     fixtureServer.close();

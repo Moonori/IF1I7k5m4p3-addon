@@ -29,8 +29,8 @@ The bare `/manifest.json` URL works too with the default configuration.
 | `/<config>/catalog/{movie,tv}/f1.json` | Session catalog |
 | `/<config>/meta/{movie,tv}/<id>.json` | Session details |
 | `/<config>/stream/{movie,tv}/<id>.json` | Stream list for a session |
-| `/proxy/<token>` | Signed stream relay |
 | `/status` | Harvester status JSON |
+| `/debug` | Manifest/session/request diagnostics |
 
 Sessions are exposed as both `movie` and `tv` items with the same IDs, so the
 addon works in clients that only understand one of the two content types.
@@ -50,29 +50,26 @@ Each real stream sends only `name` (the cleaned channel) and `description`
 (language · quality · LIVE/schedule · guide), never `title` — Stremio aliases
 `title` to `description`, and sending both makes it drop the whole list.
 
+Streams point directly at the portal: the addon never relays video bytes, so
+playback does not consume the addon host's bandwidth. The trade-off is that the
+client must be able to reach the portal itself and handle its user-agent,
+Referer and HTTP/HTTPS requirements.
+
 ## Configuration
 
 All settings are environment variables; see [`.env.example`](.env.example) for
 the full list and defaults. The important ones for deployment:
 
-- `PUBLIC_URL` — public base URL used in manifest and proxy links.
-- `PROXY_SECRET` — signing/encryption secret. Generated into
-  `data/proxy-secret` (0600) if unset. Rotating it invalidates proxy URLs and
-  the encrypted harvest cache.
+- `F1_SECRET` — encryption secret for the harvest cache. Generated into
+  `data/secret` (0600) if unset. Rotating it resets the cached feeds.
 - `PORT` / `HOST` — HTTP listener.
 - `F1_AUTO_START=0` — disable the startup scan.
-- `ALLOW_PRIVATE_STREAMS=1` — allow LAN/loopback proxy targets (development
-  only; this disables the SSRF guard).
 
 ## Security notes
 
-- Proxy URLs are HMAC-signed, so a token cannot be altered to point at another
-  host, and the relay refuses any target that is not a public HTTP(S) address.
-- The proxy re-checks every redirect hop against the SSRF guard (private,
-  loopback, link-local, CGNAT and rebinding hosts are blocked).
-- The harvest cache is encrypted at rest with a key derived from the proxy
-  secret; portal credentials never appear in `harvest.json` as plaintext.
-- `PROXY_SECRET_FILE` must resolve inside the working directory.
+- The harvest cache is encrypted at rest with a key derived from `F1_SECRET`;
+  portal credentials never appear in `harvest.json` as plaintext.
+- `F1_SECRET_FILE` must resolve inside the working directory.
 
 ## Tests
 

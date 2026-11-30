@@ -19,7 +19,6 @@ const DEFAULTS = {
   strictEnglish: false, // if true, never fall back to non-English F1 feeds
   epg: true,            // read each feed's TV guide to confirm the session
   probe: true,          // liveness-probe candidate streams
-  proxy: true,          // relay streams through the addon (fixes UA/Range/HLS)
   maxStreams: 20,
   firstRunWaitMs: 7000, // how long a first request waits for the auto-scan
   pastHours: 6,         // show sessions that started up to N hours ago

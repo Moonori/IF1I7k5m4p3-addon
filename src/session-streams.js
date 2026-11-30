@@ -12,7 +12,6 @@ import {
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
 import { getStatus as getHarvestStatus } from './harvester.js';
-import { proxyUrl } from './proxy.js';
 import { buildStream, displayName } from './format.js';
 
 const PROBE_CONCURRENCY = 12;
@@ -43,7 +42,7 @@ function epgCached(key, loader) {
  * the harvest cache and already-parsed guide data, with no network calls, so
  * Stremio/AIOStreams get the list immediately instead of timing out.
  */
-export async function findSessionStreams(cfg, session, { origin = '', fast = true } = {}) {
+export async function findSessionStreams(cfg, session, { fast = true } = {}) {
   const [auto, m3u, xt] = await Promise.all([
     autoCandidates(cfg, fast),
     m3uCandidates(cfg),
@@ -127,10 +126,12 @@ export async function findSessionStreams(cfg, session, { origin = '', fast = tru
   const now = Date.now();
   const live = session?.start?.getTime() <= now && session?.end?.getTime() >= now;
   const limit = Math.max(1, Math.min(50, Number(cfg.maxStreams) || 20));
-  const streams = unique.slice(0, limit).map((f) => {
-    const url = cfg.proxy && origin ? proxyUrl(origin, f.url) : f.url;
-    return buildStream(f, { url, live, session });
-  });
+  // Streams point straight at the portal: the addon never relays video bytes.
+  const streams = unique.slice(0, limit).map((f) => buildStream(f, {
+    url: f.url,
+    live,
+    session,
+  }));
 
   // Prepend an informational dummy stream (non-playable)
   const harvest = getHarvestStatus();

@@ -1,6 +1,7 @@
 // F1 Live Sessions — Stremio addon server.
 // Endpoints: /manifest.json, /<config>/manifest.json, catalog/meta/stream for
-// type "tv", plus /status and a signed /proxy/:token stream relay.
+// type "movie" and "tv", plus /status and /debug. Streams are direct portal
+// URLs; the addon never relays video bytes.
 
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -9,13 +10,12 @@ import { parseConfig } from './config.js';
 import { sessionsInWindow, F1_LOGO } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
-import { handleProxy } from './proxy.js';
 
 const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.3.6';
+const VERSION = '0.4.0';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -27,14 +27,13 @@ const app = new Hono();
 app.use('/*', cors());
 
 // ── request trace (shown at /debug) ──────────────────────────────────────
-// Keeps the last few non-proxy requests so we can see exactly what a client
+// Keeps the last few requests so we can see exactly what a client
 // (Stremio vs AIOStreams) asked for when something does not render.
 const recent = [];
 app.use('/*', async (c, next) => {
   const started = Date.now();
   await next();
   const path = new URL(c.req.url).pathname;
-  if (path.startsWith('/proxy/')) return;
   const entry = {
     at: new Date().toISOString(),
     method: c.req.method,
@@ -114,8 +113,6 @@ app.get('/debug', async (c) => {
     recentRequests: recent.slice(-40),
   });
 });
-
-app.get('/proxy/:token', handleProxy);
 
 // ── unprefixed (default config) resources ────────────────────────────────
 
@@ -253,10 +250,9 @@ async function streamHandler(c, cfg) {
     };
   }
 
-  const origin = process.env.PUBLIC_URL || new URL(c.req.url).origin;
   let feeds = [];
   try {
-    feeds = await findSessionStreams(cfg, s, { origin, fast: true });
+    feeds = await findSessionStreams(cfg, s, { fast: true });
   } catch (e) {
     // Stremio expects a 200 with a streams array; an empty list degrades
     // gracefully, but the failure is logged with enough context to debug.
@@ -337,7 +333,6 @@ function configurePage(prefill = null) {
   const enChecked = p.englishOnly !== false ? 'checked' : '';
   const strictChecked = p.strictEnglish ? 'checked' : '';
   const epgChecked = p.epg !== false ? 'checked' : '';
-  const proxyChecked = p.proxy !== false ? 'checked' : '';
   const maxVal = p.maxStreams ?? 20;
   const waitVal = p.firstRunWaitMs ?? 7000;
 
@@ -731,7 +726,6 @@ function configurePage(prefill = null) {
   <div class="check"><input type="checkbox" id="en" ${enChecked}><label>Prefer English feeds</label></div>
   <div class="check"><input type="checkbox" id="strict" ${strictChecked}><label>Strict English only (no fallback)</label></div>
   <div class="check"><input type="checkbox" id="epg" ${epgChecked}><label>Confirm feeds with their TV guide (EPG)</label></div>
-  <div class="check"><input type="checkbox" id="proxy" ${proxyChecked}><label>Relay streams through the addon (recommended)</label></div>
   <div class="row">
     <div class="field"><label>Max streams</label><input type="number" id="max" value="${maxVal}" min="1" max="50"></div>
     <div class="field"><label>First-request wait (ms)</label><input type="number" id="wait" value="${waitVal}" min="0" max="20000"></div>
@@ -801,7 +795,6 @@ function build(){
     englishOnly: document.getElementById('en').checked,
     strictEnglish: document.getElementById('strict').checked,
     epg: document.getElementById('epg').checked,
-    proxy: document.getElementById('proxy').checked,
     maxStreams: Number(document.getElementById('max').value) || 20,
     firstRunWaitMs: Number(document.getElementById('wait').value) || 0,
     xtreamUrl: '',
@@ -816,7 +809,7 @@ function build(){
   const base = location.origin;
   const path = cfg.autoDiscover && !cfg.redditCatalog && !cfg.strictEnglish
     && cfg.englishOnly
-    && cfg.epg && cfg.proxy && cfg.maxStreams === 20
+    && cfg.epg && cfg.maxStreams === 20
     ? '/manifest.json'
     : '/' + b64url(JSON.stringify(cfg)) + '/manifest.json';
   const addonUrl = base + path;
@@ -829,7 +822,9 @@ function build(){
     '<button class="btn btn-outline" id="copyBtn" data-url="' + addonUrl + '" onclick="copyManifestUrl()">Copy manifest URL</button>';
 }
 </script></body></html>`;
-}app.onError((err, c) => {
+}
+
+app.onError((err, c) => {
   console.error(err);
   return c.json({ error: 'internal error' }, 500);
 });

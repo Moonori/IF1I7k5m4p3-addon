@@ -34,10 +34,9 @@ if (-not $url) {
   exit 1
 }
 
-# 4. Start the addon server with PUBLIC_URL pointing at the tunnel.
+# 4. Start the addon server.
 $env:PORT = '7000'
 $env:F1_AUTO_START = '1'
-$env:PUBLIC_URL = $url
 $serverOut = Join-Path $dataDir 'server.log'
 $serverErr = Join-Path $dataDir 'server.err.log'
 Start-Process -FilePath 'node' -ArgumentList 'src/server.js' -WorkingDirectory $root `
