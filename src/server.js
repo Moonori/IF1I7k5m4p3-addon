@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.4';
+const VERSION = '0.4.5';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -54,10 +54,7 @@ function manifest() {
     id: ADDON_ID,
     version: VERSION,
     name: 'F1 Live',
-    description: 'Formula 1 practice, qualifying, sprint and race sessions with '
-      + 'automatically discovered live feeds. The addon scans public IPTV portals '
-      + 'for F1 channels, prefers English commentary, and uses each feed\'s TV guide '
-      + 'to confirm the session. Schedule from ESPN.',
+    description: 'Ready to enter the cockpit?',
     logo: F1_LOGO,
     background: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/f1.png&w=1200&h=675',
     types: TYPES,
