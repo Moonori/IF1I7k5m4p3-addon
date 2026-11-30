@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.6';
+const VERSION = '0.4.7';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -833,4 +833,11 @@ serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info) => {
   if (process.env.F1_AUTO_START !== '0') {
     startHarvest().catch((e) => console.error(`[harvest] ${e.message}`));
   }
+  // Background harvest scheduler: runs every F1_REFRESH_MS (default 30 min)
+  const refreshMs = Number(process.env.F1_REFRESH_MS) || 30 * 60 * 1000;
+  setInterval(() => {
+    console.log('[scheduler] Running scheduled harvest...');
+    startHarvest({ force: true }).catch((e) => console.error(`[harvest] ${e.message}`));
+  }, refreshMs);
+  console.log(`[scheduler] Harvest scheduled every ${Math.round(refreshMs / 60000)} minutes`);
 });
