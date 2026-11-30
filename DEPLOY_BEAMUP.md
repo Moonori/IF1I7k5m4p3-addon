@@ -1,131 +1,158 @@
 # Deploying F1 Live Addon to BeamUp (baby-beamup.club)
 
-BeamUp is a free Node.js hosting platform that runs a single process from a public GitHub repo. It's a good fit for this addon because:
-
-- ✅ Free tier (~15–25 concurrent streams, small egress budget)
-- ✅ Auto-deploys from GitHub on push
-- ✅ Provides HTTPS automatically
-- ✅ No credit card required
+BeamUp is a **Dokku-based PaaS** for Stremio addons, run by the Stremio team. You deploy via the **`beamup-cli`** command-line tool, not a web dashboard. It's free for open-source addons.
 
 ---
 
 ## Prerequisites
 
-1. **GitHub account** — repo must be **public** (BeamUp free tier requirement)
-2. **BeamUp account** — sign up at https://baby-beamup.club
-3. **This repo** already public at: `https://github.com/Moonori/IF1I7k5m4p3-addon`
+1. **Node.js** installed locally
+2. **GitHub account** with SSH key added to GitHub
+3. **Public GitHub repo** — already done: `https://github.com/Moonori/IF1I7k5m4p3-addon`
+4. **beamup-cli** installed globally:
+   ```bash
+   npm install -g beamup-cli
+   ```
 
 ---
 
 ## Step 1: Verify Repo is Ready
 
 ```bash
-# Already done — confirm:
-git remote -v
-# origin  https://github.com/Moonori/IF1I7k5m4p3-addon.git (fetch)
-# origin  https://github.com/Moonori/IF1I7k5m4p3-addon.git (push)
-
-# Ensure main branch is up to date
+# In your project directory
 git status
 git push origin main
+
+# Required files:
+# - package.json with "start": "node src/server.js"
+# - src/server.js listening on process.env.PORT (already does)
+# - No node_modules/ or data/ committed (in .gitignore)
 ```
 
-**Required files present:**
-- `package.json` with `"start": "node src/server.js"`
-- `src/server.js` listening on `process.env.PORT`
-- `.env.example` documenting all env vars
-- No `node_modules/` or `data/` committed (they're in `.gitignore`)
+---
+
+## Step 2: First-Time beamup Setup
+
+Run the CLI — it will prompt for config:
+
+```bash
+beamup
+```
+
+**Prompts:**
+```
+Host: a.baby-beamup.club
+GitHub username: Moonori
+```
+
+This saves config to `beamup.json` in your project (don't commit this file — add to `.gitignore`).
 
 ---
 
-## Step 2: Create a BeamUp Project
+## Step 3: Deploy
 
-1. Go to https://baby-beamup.club and sign in with GitHub
-2. Click **"New Project"**
-3. Select your repo: `Moonori/IF1I7k5m4p3-addon`
-4. Branch: `main`
-5. **Build Command:** `npm ci` (or leave blank — BeamUp runs `npm install` by default)
-6. **Start Command:** `npm start`
-7. **Port:** `3000` (BeamUp sets `PORT=3000` automatically)
-8. Click **Create Project**
+```bash
+beamup deploy
+```
 
-BeamUp will:
-- Clone the repo
-- Run `npm install`
-- Start `npm start`
-- Assign a public HTTPS URL like `https://f1live-xxxx.beamup.club`
+**What happens:**
+1. Prompts for project name (default: folder name, e.g. `IF1I7k5m4p3-addon`)
+2. Creates a git remote `beamup` pointing to the Dokku server
+3. Pushes your code via Git to the server
+4. Dokku builds using Heroku Node.js buildpack (detects `package.json`)
+5. Runs `npm start` → `node src/server.js` on `PORT` (set by Dokku)
+6. Provisions HTTPS at `https://<random-slug>-<project>.baby-beamup.club`
 
----
-
-## Step 3: Configure Environment Variables
-
-In the BeamUp project dashboard → **Environment Variables**, add:
-
-| Variable | Value | Notes |
-|----------|-------|-------|
-| `F1_SECRET` | (generate a long random string) | Used to encrypt harvest cache. Generate with: `openssl rand -hex 32` |
-| `F1_AUTO_START` | `1` | Run harvest on startup |
-| `F1_REFRESH_MS` | `1800000` | 30 min refresh (optional, default) |
-| `F1_MAX_CONCURRENT_PROBES` | `1` | Keep at 1 for per-host serial probing (already default) |
-
-**Do NOT set:**
-- `PUBLIC_URL` — not needed (addon constructs URLs from request origin)
-- `PROXY_SECRET` / `PROXY_SECRET_FILE` — legacy, replaced by `F1_SECRET`
-- `ALLOW_PRIVATE_STREAMS` — dev only, leave unset
+**Example output:**
+```
+Deploying to 9b7c457c25d2-IF1I7k5m4p3-addon.baby-beamup.club
+=====> Application deployed:
+To a.baby-beamup.club:9b7c457c25d2/IF1I7k5m4p3-addon
+Project URL: https://9b7c457c25d2-IF1I7k5m4p3-addon.baby-beamup.club
+```
 
 ---
 
-## Step 4: Deploy & Verify
+## Step 4: Set Environment Variables
 
-1. Click **Deploy** (or push to `main` — auto-deploys)
-2. Watch the build logs for:
-   ```
-   > f1-live@0.4.6 start
-   > node src/server.js
-   F1 Live addon running on http://0.0.0.0:3000
-   [harvest] starting…
-   ```
-3. Once "Running" status appears, open your BeamUp URL:
-   - `https://your-project.beamup.club/manifest.json`
-   - `https://your-project.beamup.club/configure`
-   - `https://your-project.beamup.club/status`
+BeamUp uses Dokku-style config via SSH. After first deploy:
+
+```bash
+# Generate a secret
+openssl rand -hex 32
+# Example output: a1b2c3d4e5f6...
+
+# Set secrets on the server
+ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=a1b2c3d4e5f6... F1_AUTO_START=1 F1_REFRESH_MS=1800000
+```
+
+**Replace:**
+- `<slug>` — the random prefix from deploy output (e.g. `9b7c457c25d2`)
+- `<project>` — your project name (e.g. `IF1I7k5m4p3-addon`)
+
+**Required vars:**
+| Variable | Value |
+|----------|-------|
+| `F1_SECRET` | 32+ hex chars (encrypts harvest cache) |
+| `F1_AUTO_START` | `1` (run harvest on startup) |
+| `F1_REFRESH_MS` | `1800000` (30 min, optional) |
+
+**Do NOT set:** `PUBLIC_URL`, `PROXY_SECRET`, `ALLOW_PRIVATE_STREAMS`
 
 ---
 
-## Step 5: Test in Stremio / AIOStreams
+## Step 5: Restart to Pick Up Env Vars
+
+```bash
+ssh dokku@deployer.beamup.dev ps:restart <slug>/<project>
+```
+
+---
+
+## Step 6: Verify
+
+Open your project URL:
+- `https://<slug>-<project>.baby-beamup.club/manifest.json`
+- `https://<slug>-<project>.baby-beamup.club/configure`
+- `https://<slug>-<project>.baby-beamup.club/status`
+
+**Expected:**
+- Manifest: `"name": "F1 Live"`, `"description": "Ready to enter the cockpit?"`
+- Configure page loads, Generate Install Links works
+- `/status` shows `running: true`, `hits`, `aliveHits`
+
+---
+
+## Step 7: Install in Stremio / AIOStreams
 
 1. Open `/configure` in browser
 2. Click **Generate Install Links**
-3. Click **Install to Stremio Web** → adds via `web.stremio.com/#/addons?addon=…`
-4. Or copy the manifest URL and paste into Stremio Desktop → Addons → Install from URL
-
-**Expected behavior:**
-- Manifest loads with `"name": "F1 Live"`, `"description": "Ready to enter the cockpit?"`
-- Catalog shows F1 sessions (movie + tv types)
-- Stream lists return direct portal URLs (no `/proxy/`)
-- `/status` shows `hits`, `aliveHits`, `running: true`
+3. Click **Install to Stremio Web** → opens `web.stremio.com/#/addons?addon=…`
+4. Or copy manifest URL → Stremio Desktop → Addons → Install from URL
 
 ---
 
-## Step 6: Ongoing Maintenance
+## Ongoing Workflow
 
-| Task | How |
-|------|-----|
-| **Update code** | `git push origin main` — BeamUp auto-redeploys |
-| **Rotate secret** | Change `F1_SECRET` in BeamUp env vars → restarts app → cache resets |
-| **View logs** | BeamUp dashboard → Logs tab |
-| **Check harvest** | Visit `/status` JSON endpoint |
-| **Restart** | BeamUp dashboard → Restart button |
+| Task | Command |
+|------|---------|
+| **Update code** | `git push origin main && beamup deploy` |
+| **View logs** | `beamup logs` or `ssh dokku@deployer.beamup.dev logs <slug>/<project>` |
+| **Check status** | `beamup status` or visit `/status` endpoint |
+| **Set new secret** | `ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=new...` then restart |
+| **Restart app** | `ssh dokku@deployer.beamup.dev ps:restart <slug>/<project>` |
 
 ---
 
 ## BeamUp-Specific Notes
 
-- **Single process only** — no horizontal scaling on free tier. The addon runs harvest + HTTP in one Node process.
-- **Ephemeral filesystem** — `data/` directory (harvest cache, logs) **survives restarts but not rebuilds**. BeamUp keeps the container between deploys, but a full rebuild (e.g., Node version change) wipes it. The encrypted `harvest.json` will re-populate on next scan.
-- **No custom domains** on free tier — you get `*.beamup.club`.
-- **Sleep policy** — free projects may sleep after inactivity. First request after sleep takes ~10–15 s cold start. Set `F1_AUTO_START=1` so harvest runs on wake.
-- **Memory limit** — ~512 MB. The addon uses ~150–200 MB typical.
+- **Dokku/Herokuish buildpack** — Node.js detected via `package.json`. Runs `npm install` then `npm start`.
+- **Single process** — harvest + HTTP in one container. Free tier: 1 container.
+- **Ephemeral filesystem** — `data/` survives restarts, **not rebuilds**. Encrypted `harvest.json` repopulates on next scan.
+- **HTTPS automatic** — Let's Encrypt via Dokku.
+- **Custom domains** — Not on free tier (requires own deployer instance).
+- **Sleep policy** — May idle after inactivity. Cold start ~10–15 s. `F1_AUTO_START=1` runs harvest on wake.
+- **Memory** — ~512 MB limit. Addon uses ~150–200 MB.
 
 ---
 
@@ -133,34 +160,65 @@ In the BeamUp project dashboard → **Environment Variables**, add:
 
 | Symptom | Fix |
 |---------|-----|
-| Build fails `npm ci` | Ensure `package-lock.json` is committed. Run `npm install` locally and commit the lockfile. |
-| App crashes on start | Check logs. Common: missing `F1_SECRET` → add it. Port binding → must listen on `0.0.0.0:3000` (`process.env.PORT`). |
-| `/status` shows `running: false` | Harvest hasn't started or crashed. Check logs for `[harvest]` errors. |
-| Streams don't play in Stremio Web | Direct portal URLs are `http://` — mixed content blocks on HTTPS addon. Works in Stremio Desktop / Nuvio. |
-| Harvest finds 0 alive streams | Portal credentials expired. Re-configure via `/configure` with valid portal URLs, or wait for auto-discovery to find new ones. |
+| `beamup` not found | `npm install -g beamup-cli` |
+| "Host key verification failed" | `ssh-keyscan deployer.beamup.dev >> ~/.ssh/known_hosts` |
+| Deploy hangs on `npm install` | Check `package-lock.json` is committed. Run `npm install` locally first. |
+| App crashes on start | `beamup logs` → check for missing `F1_SECRET` or port binding (must use `process.env.PORT`) |
+| `/status` shows `running: false` | Harvest crashed. Check logs. Set `F1_AUTO_START=1` and restart. |
+| Streams don't play in Stremio Web | Direct portal URLs are `http://` — mixed content blocks on HTTPS. Works in Desktop/Nuvio. |
+| "Remote beamup already exists" | `git remote remove beamup` then re-run `beamup deploy` |
 
 ---
 
 ## Quick Checklist
 
-- [ ] Repo is public on GitHub
-- [ ] BeamUp project created from `main` branch
-- [ ] `F1_SECRET` set in env vars (32+ hex chars)
-- [ ] `F1_AUTO_START=1` set
-- [ ] Deploy succeeds, logs show `F1 Live addon running on http://0.0.0.0:3000`
-- [ ] `/manifest.json` returns valid JSON with `name: "F1 Live"`
-- [ ] `/configure` loads, Generate Install Links works
-- [ ] Addon installs and shows sessions in Stremio/AIOStreams
+- [ ] `npm install -g beamup-cli`
+- [ ] `beamup` → host: `a.baby-beamup.club`, user: `Moonori`
+- [ ] `beamup deploy` → note the `<slug>-<project>.baby-beamup.club` URL
+- [ ] `ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=... F1_AUTO_START=1`
+- [ ] `ssh dokku@deployer.beamup.dev ps:restart <slug>/<project>`
+- [ ] Verify `/manifest.json`, `/configure`, `/status`
+- [ ] Install in Stremio/AIOStreams via generated links
 
 ---
 
-## Alternative: If BeamUp Doesn't Work
+## Alternative: GitHub Actions Auto-Deploy
 
-| Platform | Free Tier | Notes |
-|----------|-----------|-------|
-| **Fly.io** | ~160 GB/mo egress, 1 CPU, 256 MB RAM | Requires credit card (not charged). Better uptime, custom domains free. `fly launch` from repo. |
-| **Oracle Cloud** | 10 TB/mo, 4 ARM CPUs, 24 GB RAM | Always Free tier. Complex setup, account termination risk. Overkill for this. |
-| **Render** | 750 hrs/mo, sleeps after 15 min inactivity | Web service, auto-deploy from GitHub. Spins down on free tier. |
-| **Railway** | $5 trial credit, then paid | Simple, but no permanent free tier. |
+Use the official action for CI/CD:
 
-For a zero-cost, zero-card, public-GitHub-required setup, **BeamUp is the best fit**.
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy to BeamUp
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: Stremio/beamup-deploy-action@v1.0.1
+        with:
+          ssh_private_key: ${{ secrets.SSH_PRIVATE_KEY }}
+          beamup_host: a.baby-beamup.club
+          username_github: Moonori
+          project_name: IF1I7k5m4p3-addon
+```
+
+**Required repo secrets:**
+- `SSH_PRIVATE_KEY` — dedicated deploy key (add to GitHub → Settings → Deploy keys)
+
+---
+
+## Why This Works for F1 Live
+
+- **Stremio-native** — built by Stremio team for Stremio addons
+- **Zero cost** — free for public addons
+- **HTTPS + custom subdomain** — automatic
+- **Git push deploy** — familiar workflow
+- **Dokku under the hood** — battle-tested, Heroku-compatible
+- **Secrets via SSH** — no web dashboard needed
