@@ -79,10 +79,15 @@ export function encryptState(obj) {
   });
 }
 
+let loadedLegacyPlaintext = false;
+
 /** Decrypt a stored harvest state; legacy plaintext files are returned as-is. */
 export function decryptState(raw) {
   const parsed = JSON.parse(raw);
-  if (parsed?.v !== 1) return parsed;
+  if (parsed?.v !== 1) {
+    loadedLegacyPlaintext = true;
+    return parsed;
+  }
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
     STATE_KEY,
@@ -128,6 +133,9 @@ function saveState() {
 
 let state = loadState();
 let running = null;
+// Migrate a legacy plaintext file as soon as it is loaded, so credentials do
+// not linger on disk until the first scan.
+if (loadedLegacyPlaintext) saveState();
 
 function dedupePortals(portals) {
   const seen = new Set();
