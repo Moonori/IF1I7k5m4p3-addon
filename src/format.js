@@ -1,0 +1,149 @@
+// Stream presentation helpers.
+//
+// Stremio renders `name` as the bold first line and `description` as the
+// smaller second line. We keep the stream object deliberately minimal: name,
+// description and url. No behaviorHints, and no `title` (Stremio aliases it to
+// `description`, so sending both breaks its parser).
+
+import { tagsOf } from './matching.js';
+
+const LANG_NAMES = {
+  EN: 'English', ENG: 'English',
+  AR: 'Arabic', SA: 'Arabic', AE: 'Arabic', EG: 'Arabic', MA: 'Arabic',
+  ES: 'Spanish', DE: 'German', FR: 'French', IT: 'Italian', PT: 'Portuguese',
+  NL: 'Dutch', PL: 'Polish', TR: 'Turkish', RU: 'Russian', UK: 'Ukrainian',
+  SE: 'Swedish', NO: 'Norwegian', DK: 'Danish', FI: 'Finnish', GR: 'Greek',
+  RO: 'Romanian', HU: 'Hungarian', CZ: 'Czech', SK: 'Slovak', BG: 'Bulgarian',
+  HR: 'Croatian', RS: 'Serbian', SI: 'Slovenian', LT: 'Lithuanian',
+  LV: 'Latvian', EE: 'Estonian', IL: 'Hebrew', FA: 'Persian', UR: 'Urdu',
+  HI: 'Hindi', ID: 'Indonesian', MY: 'Malay', PH: 'Filipino', TH: 'Thai',
+  VN: 'Vietnamese', CN: 'Chinese', TW: 'Chinese', JP: 'Japanese', KR: 'Korean',
+  IN: 'Indian', BR: 'Portuguese', MX: 'Spanish', CA: 'English',
+  AU: 'English', NZ: 'English', IE: 'English', ZA: 'English', US: 'English',
+  GB: 'English',
+};
+
+// Decorative bullets and separators IPTV lists put around channel names.
+const EDGE_DECOR = /^[\s#✦✧●○◦•▪▫◉◈★☆*|/\\~=+\-–—:;,]+|[\s#✦✧●○◦•▪▫◉◈★☆*|/\\~=+\-–—:;,]+$/g;
+
+// Superscript/modifier quality tags providers add, e.g. "Sky Sport F1 ᶠʰᵈ".
+const MODIFIER_LETTERS =
+  /[\u02B0-\u02FF\u1D2C-\u1D6A\u1D9B-\u1DBF\u2070-\u209F]/g;
+
+// Region / source prefixes IPTV lists bolt onto channel names: "UK - Sky Sports F1".
+const REGION_PREFIX =
+  /^(?:UK|US|USA|CA|AU|NZ|DE|FR|ES|IT|PT|NL|PL|TR|RU|UA|AR|IN|MX|BR|IE|SE|NO|DK|FI|GR|RO|HU|CZ|SK|BG|HR|RS|SI|LT|LV|EE|IL|ZA|VIP|VOD|PPV|HD|FHD|UHD|4K|SD)\s*[-|:]\s+/i;
+
+// Trailing quality/format noise; the quality is shown separately.
+const QUALITY_TAIL =
+  /(?:[\s\-–—|·/]*(?:\(?\b(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|H\.?264|AVC|50\s*FPS|60\s*FPS|50FPS|60FPS)\b\)?|\(\s*\d{3,4}p\s*\)))+$/i;
+
+// Words that should stay upper-case when we tidy an ALL-CAPS channel name.
+const KEEP_UPPER = new Set([
+  'F1', 'F1TV', 'F2', 'F3', 'TV', 'HD', 'FHD', 'UHD', '4K', '8K', 'SD', 'HDR',
+  'ESPN', 'ABC', 'CBS', 'NBC', 'FOX', 'SKY', 'BBC', 'ITV', 'CCTV', 'USA', 'UK',
+  'US', 'GP', 'PPV', 'IPTV', 'MBC', 'OSN', 'DAZN', 'VIA', 'TSN', 'RTL', 'ARD',
+  'ZDF', 'ORF', 'SRF', 'NOS', 'SVT', 'DR', 'YLE', 'MTV', 'VTM', 'TF1', 'CANAL',
+]);
+
+/** A clean channel name without the quality suffix or list decoration. */
+export function cleanChannelName(raw) {
+  const original = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!original) return 'Unknown channel';
+  let s = original.replace(EDGE_DECOR, '');
+  s = s.replace(MODIFIER_LETTERS, '');
+  // The language is shown as a badge, so drop a leading "EN:" style tag.
+  s = s.replace(/^(?:EN|ENG|ENGLISH|INGLES|INGLÉS)\s*[:|/\-–—]\s*/i, '');
+  // "F1 - Sky Sports F1" -> "Sky Sports F1"; keep "F1 TV" intact.
+  s = s.replace(/^F1\s*[-|:]\s+(?=\S)/i, '');
+  // "UK - Sky Sports F1" / "VIP: Sky Sports F1" -> "Sky Sports F1".
+  s = s.replace(REGION_PREFIX, '');
+  s = s.replace(/\s*\|\s*/g, ' | ');
+  s = s.replace(QUALITY_TAIL, '');
+  s = s.replace(/[\s\-–—|·/]+$/g, '').trim();
+  return s || original;
+}
+
+/** Title-case a fully upper-case name so the list reads like a TV guide. */
+function tidyCase(name) {
+  if (/[a-z]/.test(name)) return name; // already has normal casing
+  return name.split(/(\s+)/).map((word) => {
+    if (!word.trim()) return word;
+    const bare = word.replace(/[^A-Za-z0-9]/g, '');
+    if (!bare) return word;
+    if (/\d/.test(bare) || KEEP_UPPER.has(bare.toUpperCase())) return word.toUpperCase();
+    return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+  }).join('');
+}
+
+/** Normalise a few common brand spellings that IPTV lists shout in caps. */
+function fixBrands(name) {
+  return name
+    .replace(/\bF1TV\b/gi, 'F1 TV')
+    .replace(/\bSKY\b/g, 'Sky')
+    .replace(/\bSPORTS\b/g, 'Sports')
+    .replace(/\bSPORT\b/g, 'Sport');
+}
+
+/** Display name: clean separators, drop quality tails, tidy SHOUTING names. */
+export function displayName(raw) {
+  return fixBrands(tidyCase(cleanChannelName(raw)));
+}
+
+/** Human quality label. FHD is the IPTV term for 1080p. */
+export function qualityLabel(quality) {
+  return { '4K': '4K', FHD: '1080p', HD: 'HD', SD: 'SD' }[quality] ?? null;
+}
+
+export function languageName(feed) {
+  if (feed.english) return 'English';
+  const tag = String(feed.langTag || tagsOf(feed.name).lang || '').toUpperCase();
+  if (LANG_NAMES[tag]) return LANG_NAMES[tag];
+  if (feed.lang === 'other') return 'Non-English';
+  return null;
+}
+
+/** When a session is not on air yet: "Starts in 45 min" / "Sun 14:00" / "Ended". */
+function scheduleLabel(session) {
+  const start = session?.start instanceof Date ? session.start : new Date(session?.start ?? NaN);
+  const end = session?.end instanceof Date ? session.end : new Date(session?.end ?? NaN);
+  if (Number.isNaN(start.getTime())) return null;
+  const now = Date.now();
+  if (!Number.isNaN(end.getTime()) && end.getTime() < now) return 'Ended';
+  const minutes = Math.round((start.getTime() - now) / 60000);
+  if (minutes <= 0) return 'Starts soon';
+  if (minutes <= 90) return `Starts in ${minutes} min`;
+  return start.toLocaleString(undefined, {
+    weekday: 'short', hour: '2-digit', minute: '2-digit',
+  });
+}
+
+/**
+ * Build a plain Stremio stream object: a useful first line (the channel) and a
+ * compact second line (language · quality · live/schedule · guide).
+ *
+ * Only `description` is sent, never `title`: Stremio's core deserialises
+ * `title` as an alias of `description`, so sending both makes serde fail with a
+ * duplicate field and the whole stream list is dropped ("No streams were found").
+ */
+export function buildStream(feed, { url, live = false, session = null } = {}) {
+  const name = displayName(feed.name);
+  const bits = [];
+  const lang = languageName(feed);
+  if (lang) bits.push(lang);
+  const quality = qualityLabel(feed.quality);
+  if (quality) bits.push(quality);
+  if (live) bits.push('LIVE');
+  else {
+    const schedule = scheduleLabel(session);
+    if (schedule) bits.push(schedule);
+  }
+  if (feed.score >= 1) bits.push('EPG ✓');
+  if (feed.alive === false) bits.push('unverified');
+
+  return {
+    name,
+    description: bits.join(' · '),
+    url,
+  };
+}

@@ -1,0 +1,534 @@
+// Test suite: run with `node test/run-tests.mjs`. Uses only the Node stdlib.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const FIXTURE_PORT = 45991;
+const AUTO_FIXTURE_PORT = 45992;
+const PORT = 45990;
+const AUTO_PORT = 45993;
+const TMP = path.join(os.tmpdir(), 'f1-addon-tests');
+fs.mkdirSync(TMP, { recursive: true });
+
+function wait(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+let passed = 0, failed = 0;
+function test(name, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => { passed++; console.log(`  ok  ${name}`); })
+    .catch((e) => { failed++; console.error(`FAIL  ${name}\n      ${e.stack || e.message}`); });
+}
+
+// ── unit: matching ──
+const {
+  matchesKeywords, tagsOf, likelyEnglish, languageOf, epgScore, epgLooksLikeF1,
+  isF1Channel, channelPriority,
+} = await import('../src/matching.js');
+const { parseM3U, parseXMLTV } = await import('../src/sources/m3u.js');
+const { encodeConfig, parseConfig } = await import('../src/config.js');
+const { parseScoreboard } = await import('../src/espn.js');
+const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/catalog/cloudvault.js');
+const { extractPortals } = await import('../src/catalog/reddit.js');
+const { signUrl, verifyToken } = await import('../src/proxy.js');
+const { buildStream } = await import('../src/format.js');
+const portals = await import('../src/portals.js');
+const { encryptState, decryptState } = await import('../src/harvester.js');
+
+await test('keyword match: word-boundary for short keywords', () => {
+  assert.ok(matchesKeywords('Sky Sports F1 HD'));
+  assert.ok(matchesKeywords('F1 TV Pro'));
+  assert.ok(matchesKeywords('F1 2023 Game'));
+  assert.ok(!matchesKeywords('F2 Championship'));
+});
+await test('keyword match: exclusions beat keywords', () => {
+  assert.ok(!matchesKeywords('F1 MotoGP Highlights', undefined, ['motogp']));
+});
+await test('keyword match: rejects non-F1 channels', () => {
+  assert.ok(!matchesKeywords('CNN International'));
+  assert.ok(!matchesKeywords('Cartoon Network'));
+  assert.ok(matchesKeywords('beIN Sports F1'));
+  assert.ok(matchesKeywords('Sky Sports F1'));
+});
+await test('F1 channel filter rejects other motorsports', () => {
+  assert.ok(isF1Channel('EN: Sky Sports F1 HD'));
+  assert.ok(isF1Channel('F1 TV PRO LIVE'));
+  assert.ok(!isF1Channel('MotoGP Racing'));
+  assert.ok(!isF1Channel('NASCAR Cup Series'));
+  assert.ok(!isF1Channel('Formula 2 Championship'));
+  assert.ok(!isF1Channel('CNN International'));
+});
+await test('tagsOf parses name tags', () => {
+  assert.deepEqual(tagsOf('EN: Sky Sports F1 HD'), { number: null, lang: 'EN', quality: 'HD' });
+  assert.deepEqual(tagsOf('beIN SPORTS 2 AR FHD'), { number: '2', lang: 'AR', quality: 'FHD' });
+});
+await test('likelyEnglish: explicit tags and broadcasters', () => {
+  assert.ok(likelyEnglish('EN: Sky Sports F1 HD'));
+  assert.ok(!likelyEnglish('beIN SPORTS 2 AR FHD'));
+  assert.ok(likelyEnglish('Sky Sports F1 HD'));
+  assert.ok(likelyEnglish('SKY SPORT F1 FHD'));
+  assert.ok(likelyEnglish('F1 TV PRO LIVE'));
+  assert.ok(likelyEnglish('x', 'en'));
+  assert.ok(!likelyEnglish('x', 'ar'));
+  assert.equal(languageOf('DAZN F1 HD'), 'unknown');
+  assert.equal(languageOf('ES: DAZN F1 HD'), 'other');
+});
+await test('channelPriority ranks Sky/F1 TV above generic', () => {
+  assert.ok(channelPriority('EN: Sky Sports F1 HD') > channelPriority('F1 Channel'));
+  assert.ok(channelPriority('F1 TV PRO LIVE') > channelPriority('F1 Channel'));
+});
+const SESSION = { shortName: 'Qatar Grand Prix', raceName: 'Qatar Grand Prix', circuit: 'Lusail International Circuit', label: 'Race', type: 'Race', start: new Date('2026-12-06T13:00:00Z'), end: new Date('2026-12-06T15:30:00Z') };
+await test('epgScore: guide naming race inside window scores', () => {
+  const p = { title: 'Formula 1: Qatar Grand Prix Race', desc: 'Live coverage from Lusail', start: new Date('2026-12-06T12:30:00Z'), stop: new Date('2026-12-06T16:00:00Z') };
+  assert.ok(epgScore(p, SESSION) >= 2);
+  assert.ok(epgLooksLikeF1(p));
+});
+await test('epgScore: wrong programme scores 0', () => {
+  const p = { title: 'Premier League Match of the Day', desc: '', start: new Date('2026-12-06T13:00:00Z'), stop: new Date('2026-12-06T15:00:00Z') };
+  assert.equal(epgScore(p, SESSION), 0);
+  assert.ok(!epgLooksLikeF1(p));
+});
+await test('epgScore: outside window scores 0', () => {
+  const p = { title: 'Qatar Grand Prix Race', desc: '', start: new Date('2026-12-05T13:00:00Z'), stop: new Date('2026-12-05T15:00:00Z') };
+  assert.equal(epgScore(p, SESSION), 0);
+});
+
+// ── unit: catalog parsing ──
+await test('Cloud Vault CSV parser', () => {
+  assert.deepEqual(parseCsvLine('"http://a:8080","user","pass","x"'), ['http://a:8080', 'user', 'pass', 'x']);
+  const portals = parsePortalCsv([
+    'http://one.example:8080,user1,pass1,extra',
+    'http://two.example:8080,user2,pass2',
+    'not-a-host,user3,pass3',
+    'http://one.example:8080,user1,pass1',
+  ].join('\n'));
+  assert.equal(portals.length, 2);
+  assert.equal(portals[0].url, 'http://one.example:8080');
+  assert.equal(portals[0].username, 'user1');
+  assert.equal(portalFromRow(['http://x.example', 'ab', 'pass']), null);
+});
+await test('Reddit portal extraction (query, path, labelled, combo)', () => {
+  const text = [
+    'Portal: http://p1.example:8080 Username: alpha Password: secret1',
+    'http://p2.example:8080/live/beta/secret2/12.ts',
+    'http://p3.example:8080?username=gamma&password=secret3',
+    'http://p4.example:8080 delta secret4',
+  ].join('\n');
+  const found = extractPortals(text, 'test');
+  assert.ok(found.length >= 4, `expected 4 portals, got ${found.length}`);
+  assert.ok(found.some((p) => p.username === 'alpha' && p.password === 'secret1'));
+  assert.ok(found.some((p) => p.username === 'beta' && p.password === 'secret2'));
+  assert.ok(found.some((p) => p.username === 'gamma' && p.password === 'secret3'));
+});
+
+// ── unit: M3U / XMLTV ──
+await test('M3U parser', () => {
+  const ch = parseM3U([
+    '#EXTM3U',
+    '#EXTINF:-1 tvg-id="skyf1.uk" tvg-name="Sky F1" tvg-logo="http://l.png" group-title="Sports",EN: Sky Sports F1 HD',
+    'http://stream.example.com/skyf1.m3u8',
+    '#EXTINF:-1 tvg-id="bein2" group-title="Sports",beIN SPORTS 2 AR FHD',
+    'http://stream.example.com/bein2.ts',
+  ].join('\n'));
+  assert.equal(ch.length, 2);
+  assert.equal(ch[0].name, 'EN: Sky Sports F1 HD');
+  assert.equal(ch[0].tvgId, 'skyf1.uk');
+  assert.equal(ch[1].url, 'http://stream.example.com/bein2.ts');
+});
+await test('XMLTV parser (times, CDATA, lang)', () => {
+  const xml = `<?xml version="1.0"?>
+<tv>
+  <programme start="20261206130000 +0000" stop="20261206160000 +0000" channel="skyf1.uk">
+    <title lang="en">Formula 1: Qatar Grand Prix Race</title>
+    <desc lang="en"><![CDATA[Live from Lusail]]></desc>
+  </programme>
+</tv>`;
+  const p = parseXMLTV(xml);
+  assert.equal(p.length, 1);
+  assert.equal(p[0].channel, 'skyf1.uk');
+  assert.equal(p[0].start.toISOString(), '2026-12-06T13:00:00.000Z');
+  assert.equal(p[0].title, 'Formula 1: Qatar Grand Prix Race');
+  assert.equal(p[0].desc, 'Live from Lusail');
+  assert.equal(p[0].lang, 'en');
+});
+
+// ── unit: config ──
+await test('config encode/parse round trip', () => {
+  const cfg = {
+    autoDiscover: true, redditCatalog: false, englishOnly: true, strictEnglish: false,
+    epg: true, probe: false, proxy: false, maxStreams: 12, firstRunWaitMs: 0,
+    pastHours: 6, aheadDays: 14,
+    xtreamUrl: 'http://p:8080', xtreamUser: 'u1', xtreamPass: 'pw', m3uUrl: '', xmltvUrl: '',
+  };
+  const back = parseConfig(encodeConfig(cfg));
+  assert.equal(back.xtreamUrl, 'http://p:8080');
+  assert.equal(back.xtreamUser, 'u1');
+  assert.equal(back.probe, false);
+  assert.equal(back.proxy, false);
+  assert.equal(back.maxStreams, 12);
+});
+await test('config: default works, auto-off without a source is invalid', () => {
+  assert.ok(parseConfig(null));
+  assert.equal(parseConfig(encodeConfig({ autoDiscover: false })), null);
+  assert.ok(parseConfig(encodeConfig({ autoDiscover: false, m3uUrl: 'http://x/y.m3u' })));
+});
+
+// ── unit: proxy signing ──
+await test('proxy tokens round-trip and reject tampering', () => {
+  const url = 'http://example.com/live/u/p/1.ts';
+  const token = signUrl(url);
+  assert.equal(verifyToken(token), url);
+  assert.equal(verifyToken(token.slice(0, -1) + (token.endsWith('a') ? 'b' : 'a')), null);
+  assert.equal(verifyToken('not-a-token'), null);
+});
+
+// ── unit: proxy hardening ──
+await test('proxy: PROXY_SECRET_FILE cannot escape the working directory', () => {
+  const entry = pathToFileURL(path.resolve('src/proxy.js')).href;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(entry)})`], {
+    env: { ...process.env, PROXY_SECRET_FILE: path.join(os.tmpdir(), 'f1-outside-secret') },
+    encoding: 'utf8',
+  });
+  assert.notEqual(res.status, 0, 'process should refuse a secret path outside cwd');
+  assert.match(res.stderr, /escapes the working directory/);
+});
+
+// ── unit: stream formatting ──
+await test('buildStream: channel name + detail line, never title/hints', () => {
+  const s = buildStream(
+    { name: 'EN: Sky Sports F1 HD', quality: 'FHD', english: true, score: 2 },
+    { url: 'http://example/a.ts', live: true },
+  );
+  assert.deepEqual(Object.keys(s).sort(), ['description', 'name', 'url']);
+  assert.equal(s.name, 'Sky Sports F1');
+  assert.equal(s.description, 'English · 1080p · LIVE · EPG ✓');
+});
+await test('buildStream: upcoming start time and ended fallback', () => {
+  const start = new Date(Date.now() + 20 * 60000);
+  const soon = buildStream(
+    { name: 'F1 TV', english: true },
+    { url: 'u', session: { start, end: new Date(start.getTime() + 3600e3) } },
+  );
+  assert.ok(soon.description.includes('Starts in 20 min'), soon.description);
+
+  const now = Date.now();
+  const ended = buildStream(
+    { name: 'F1 TV' },
+    { url: 'u', session: { start: new Date(now - 7200e3), end: new Date(now - 3600e3) } },
+  );
+  assert.ok(ended.description.includes('Ended'), ended.description);
+});
+
+// ── unit: portal client ──
+await test('portals: normalizeUrl adds a scheme and strips trailing slashes', () => {
+  assert.equal(portals.normalizeUrl(' CCTV '), 'http://CCTV');
+  assert.equal(portals.normalizeUrl('https://x.example:8080///'), 'https://x.example:8080');
+  assert.equal(portals.normalizeUrl(''), '');
+});
+await test('portals: verifyPortal and shortEpg parse player_api', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.searchParams.get('action') === 'get_short_epg') {
+      const b64 = (v) => Buffer.from(v, 'utf8').toString('base64');
+      return {
+        ok: true,
+        async text() {
+          return JSON.stringify({
+            epg_listings: [{
+              title: b64('Formula 1: Qatar Grand Prix Race'),
+              description: b64('Live from Lusail'),
+              start_timestamp: 1796560200,
+              stop_timestamp: 1796569200,
+              lang: 'en',
+            }],
+          });
+        },
+      };
+    }
+    return {
+      ok: true,
+      async text() {
+        return JSON.stringify({
+          user_info: { auth: 1, status: 'Active', username: 'u', max_connections: '2' },
+        });
+      },
+    };
+  };
+  try {
+    const verified = await portals.verifyPortal({ url: 'http://portal.example:8080/', username: 'u', password: 'p' });
+    assert.equal(verified.url, 'http://portal.example:8080');
+    assert.equal(verified.maxConnections, '2');
+    assert.equal(verified.alive, true);
+
+    const epg = await portals.shortEpg(verified, '12', { limit: 2 });
+    assert.equal(epg.length, 1);
+    assert.equal(epg[0].title, 'Formula 1: Qatar Grand Prix Race');
+    assert.equal(epg[0].lang, 'en');
+    assert.equal(epg[0].start.toISOString(), new Date(1796560200 * 1000).toISOString());
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+// ── unit: harvest state at rest ──
+await test('harvest state: encrypted at rest, decrypts, detects tampering', () => {
+  const state = {
+    portals: [{ url: 'http://p', username: 'u', password: 'hunter2', alive: true }],
+    hits: [{ url: 'http://p/live/u/hunter2/1.ts', alive: true }],
+  };
+  const raw = encryptState(state);
+  assert.ok(!raw.includes('hunter2'), 'password must not be stored in plaintext');
+  assert.ok(!raw.includes('username'), 'credentials must not be stored in plaintext');
+  assert.deepEqual(decryptState(raw), state);
+
+  // Legacy plaintext files must still load.
+  assert.deepEqual(decryptState(JSON.stringify(state)), state);
+
+  const tampered = JSON.parse(raw);
+  const body = Buffer.from(tampered.data, 'base64');
+  body[0] ^= 1;
+  tampered.data = body.toString('base64');
+  assert.throws(() => decryptState(JSON.stringify(tampered)));
+});
+
+// ── unit: ESPN scoreboard parse ──
+await test('ESPN scoreboard → sessions with per-session times', () => {
+  const body = {
+    leagues: [{ logos: [{ href: 'http://logo.png' }] }],
+    events: [{
+      id: '600057451', uid: 's:2000~l:2030~e:600057451',
+      name: 'Etihad Airways Abu Dhabi Grand Prix', shortName: 'Abu Dhabi GP',
+      circuit: { fullName: 'Yas Marina Circuit', address: { city: 'Abu Dhabi', country: 'United Arab Emirates' } },
+      competitions: [
+        { id: '401839143', type: { abbreviation: 'FP1' }, startDate: '2026-12-04T09:30Z', endDate: '2026-12-04T10:30Z', status: { type: { state: 'pre' } }, broadcasts: [{ names: ['Apple TV'] }] },
+        { id: '401839147', type: { abbreviation: 'Race' }, startDate: '2026-12-06T13:00Z', endDate: '2026-12-06T15:00Z', status: { type: { state: 'pre' } }, broadcasts: [{ names: ['Apple TV'] }], geoBroadcasts: [{ media: { shortName: 'Apple TV' }, lang: 'en' }] },
+      ],
+    }],
+  };
+  const out = parseScoreboard(body);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].label, 'Practice 1');
+  assert.equal(out[1].label, 'Race');
+  assert.equal(out[1].raceName, 'Abu Dhabi Grand Prix');
+  assert.equal(out[1].broadcasts[0], 'Apple TV');
+});
+
+// ── helpers ──
+function tsBytes() {
+  const buf = Buffer.alloc(564, 0);
+  for (let i = 0; i < 564; i += 188) buf[i] = 0x47;
+  return buf;
+}
+
+function spawnServer(env) {
+  const child = spawn(process.execPath, ['src/server.js'], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let logs = '';
+  child.stdout.on('data', (d) => { logs += d; });
+  child.stderr.on('data', (d) => { logs += d; });
+  return { child, logs: () => logs };
+}
+
+async function waitForStatus(base, predicate, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const s = await (await fetch(`${base}/status`)).json();
+      if (predicate(s)) return s;
+    } catch { /* server not up yet */ }
+    await wait(300);
+  }
+  throw new Error('timed out waiting for addon status');
+}
+
+// ── end-to-end: BYO M3U ──
+await test('end-to-end: manifest → catalog → meta → stream (M3U)', async () => {
+  const fixtureM3U = [
+    '#EXTM3U',
+    '#EXTINF:-1 tvg-id="skyf1" group-title="Sports",EN: Sky Sports F1 HD',
+    `http://127.0.0.1:${FIXTURE_PORT}/skyf1.ts`,
+    '#EXTINF:-1 tvg-id="bein2" group-title="Sports",beIN SPORTS 2 AR FHD',
+    `http://127.0.0.1:${FIXTURE_PORT}/bein2.ts`,
+    '#EXTINF:-1 tvg-id="cnn" group-title="News",CNN International HD',
+    `http://127.0.0.1:${FIXTURE_PORT}/cnn.ts`,
+  ].join('\n');
+  const fixtureXMLTV = `<tv><programme start="20261206123000 +0000" stop="20261206163000 +0000" channel="skyf1"><title lang="en">Formula 1: Abu Dhabi Grand Prix Race</title><desc lang="en">Live from Yas Marina</desc></programme></tv>`;
+
+  const fixtureServer = http.createServer((req, res) => {
+    if (req.url === '/m3u.m3u') { res.end(fixtureM3U); return; }
+    if (req.url === '/epg.xml') { res.end(fixtureXMLTV); return; }
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
+  });
+  await new Promise((r) => fixtureServer.listen(FIXTURE_PORT, '127.0.0.1', r));
+
+  const cfg = encodeConfig({
+    autoDiscover: false,
+    m3uUrl: `http://127.0.0.1:${FIXTURE_PORT}/m3u.m3u`,
+    xmltvUrl: `http://127.0.0.1:${FIXTURE_PORT}/epg.xml`,
+    englishOnly: true, probe: true, proxy: false, pastHours: 6, aheadDays: 14,
+  });
+  const { child, logs } = spawnServer({
+    PORT: String(PORT),
+    F1_AUTO_START: '0',
+    ALLOW_PRIVATE_STREAMS: '1',
+    PROXY_SECRET: 'test-secret',
+  });
+  try {
+    await wait(900);
+    const base = `http://127.0.0.1:${PORT}/${cfg}`;
+
+    const man = await (await fetch(`${base}/manifest.json`)).json();
+    assert.equal(man.behaviorHints.configurationRequired, false);
+    assert.deepEqual(man.types, ['movie', 'tv']);
+    assert.equal(man.catalogs.length, 4);
+    assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1'));
+    assert.ok(man.catalogs.some((x) => x.type === 'tv' && x.id === 'f1'));
+
+    const cat = await (await fetch(`${base}/catalog/movie/f1.json`)).json();
+    assert.ok(cat.metas.length > 0, 'catalog should have sessions');
+    const raceMeta = cat.metas.find((m) => m.name.includes('Abu Dhabi') && m.name.includes('Race'));
+    assert.ok(raceMeta, `expected an Abu Dhabi GP Race meta, got: ${cat.metas.map((m) => m.name).join(' | ')}`);
+    assert.equal(raceMeta.type, 'movie');
+    assert.ok(raceMeta.videos === undefined);
+
+    const tvCat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();
+    const tvRace = tvCat.metas.find((m) => m.id === raceMeta.id);
+    assert.equal(tvRace.type, 'tv');
+    assert.equal(typeof tvRace.behaviorHints.isLive, 'boolean');
+    assert.equal(tvRace.behaviorHints.hasScheduledVideos, true);
+
+    const meta = await (await fetch(`${base}/meta/tv/${raceMeta.id}.json`)).json();
+    assert.equal(meta.meta.id, raceMeta.id);
+    assert.ok(meta.meta.videos[0].startTime);
+    assert.ok(meta.meta.videos[0].endTime);
+    assert.equal(meta.meta.behaviorHints.defaultVideoId, undefined);
+
+    const movieMeta = await (await fetch(`${base}/meta/movie/${raceMeta.id}.json`)).json();
+    assert.equal(movieMeta.meta.type, 'movie');
+    assert.ok(movieMeta.meta.videos === undefined);
+
+    const str = await (await fetch(`${base}/stream/movie/${raceMeta.id}.json`)).json();
+    assert.ok(str.streams.length >= 1, `expected streams, got ${str.streams.length}; logs: ${logs()}`);
+    assert.equal(str.streams[0].behaviorHints, undefined, 'stream hints should be reverted');
+    assert.equal(str.streams[0].title, undefined, 'title must not be sent: Stremio aliases it to description');
+    assert.ok(str.streams[0].description, 'description should carry the detail line');
+    assert.ok(!str.streams[0].description.includes('via '), 'source host should not be shown');
+    assert.ok(!str.streams[0].description.includes('sources'), 'collapsed duplicate count should not be shown');
+    const names = str.streams.map((s) => s.name).join(' | ');
+    assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
+    assert.ok(!names.includes('beIN SPORTS 2 AR'), 'arabic feed should be filtered in englishOnly mode');
+    assert.ok(!names.includes('CNN'), 'non-F1 channel should be filtered');
+
+    const tvStr = await (await fetch(`${base}/stream/tv/${raceMeta.id}.json`)).json();
+    assert.equal(tvStr.streams.length, str.streams.length, 'tv and movie streams should match');
+
+    const srch = await (await fetch(`${base}/catalog/movie/f1.json?search=abu%20dhabi`)).json();
+    assert.ok(srch.metas.every((m) => m.name.toLowerCase().includes('abu dhabi')));
+  } finally {
+    child.kill();
+    fixtureServer.close();
+  }
+});
+
+// ── end-to-end: automatic catalog + portal ──
+await test('end-to-end: auto discovery → harvest → English F1 stream → proxy', async () => {
+  const b64 = (s) => Buffer.from(s, 'utf8').toString('base64');
+  const epgStart = Math.floor(Date.parse('2026-12-06T12:30:00Z') / 1000);
+  const epgStop = Math.floor(Date.parse('2026-12-06T16:00:00Z') / 1000);
+  const liveStreams = [
+    { stream_id: 1, name: 'EN: Sky Sports F1 HD', stream_icon: '', category_id: '1', epg_channel_id: 'skyf1', container_extension: 'ts' },
+    { stream_id: 2, name: 'AR: beIN SPORTS 2 FHD', stream_icon: '', category_id: '1', epg_channel_id: 'bein2', container_extension: 'ts' },
+    { stream_id: 3, name: 'CNN International HD', stream_icon: '', category_id: '2', epg_channel_id: 'cnn', container_extension: 'ts' },
+  ];
+
+  const fixtureServer = http.createServer((req, res) => {
+    const u = new URL(req.url, `http://127.0.0.1:${AUTO_FIXTURE_PORT}`);
+    if (u.pathname === '/player_api.php') {
+      const action = u.searchParams.get('action');
+      res.setHeader('content-type', 'application/json');
+      if (action === 'get_live_streams') { res.end(JSON.stringify(liveStreams)); return; }
+      if (action === 'get_short_epg') {
+        res.end(JSON.stringify({
+          epg_listings: [{
+            title: b64('Formula 1: Abu Dhabi Grand Prix Race'),
+            description: b64('Live from Yas Marina'),
+            start_timestamp: epgStart,
+            stop_timestamp: epgStop,
+          }],
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ user_info: { auth: 1, status: 'Active', username: 'u', max_connections: '1' } }));
+      return;
+    }
+    if (/^\/live\/u\/p\/\d+\.ts$/.test(u.pathname)) {
+      res.setHeader('content-type', 'video/mp2t');
+      res.end(tsBytes());
+      return;
+    }
+    res.statusCode = 404;
+    res.end('nope');
+  });
+  await new Promise((r) => fixtureServer.listen(AUTO_FIXTURE_PORT, '127.0.0.1', r));
+
+  const catalogFile = path.join(TMP, 'catalog.json');
+  const harvestFile = path.join(TMP, 'harvest.json');
+  fs.writeFileSync(catalogFile, JSON.stringify([{
+    url: `http://127.0.0.1:${AUTO_FIXTURE_PORT}`,
+    username: 'u',
+    password: 'p',
+  }]), 'utf8');
+  try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+
+  const { child, logs } = spawnServer({
+    PORT: String(AUTO_PORT),
+    F1_CATALOG_FILE: catalogFile,
+    F1_HARVEST_FILE: harvestFile,
+    F1_TARGET_PORTALS: '1',
+    F1_MAX_VERIFY: '3',
+    F1_MAX_PER_PORTAL: '10',
+    F1_REFRESH_MS: '600000',
+    F1_AUTO_START: '1',
+    ALLOW_PRIVATE_STREAMS: '1',
+    PROXY_SECRET: 'test-secret',
+  });
+  try {
+    const base = `http://127.0.0.1:${AUTO_PORT}`;
+    const status = await waitForStatus(base, (s) => s.hits > 0, 30000);
+    assert.ok(status.aliveHits >= 1, `no alive hits; status: ${JSON.stringify(status)}`);
+
+    const cat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();
+    const race = cat.metas.find((m) => m.name.includes('Abu Dhabi') && m.name.includes('Race'));
+    assert.ok(race, `expected Abu Dhabi race, got ${cat.metas.map((m) => m.name).join(' | ')}`);
+
+    const str = await (await fetch(`${base}/stream/tv/${race.id}.json`)).json();
+    assert.ok(str.streams.length >= 2, `expected auto streams + info; logs: ${logs()}`);
+    const names = str.streams.map((s) => s.name).join(' | ');
+    assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
+    assert.ok(!names.includes('beIN SPORTS 2'), 'Arabic feed should be filtered');
+    assert.ok(!names.includes('CNN'), 'non-F1 feed should be filtered');
+    // First stream is the info dummy; find the first real proxied stream
+    const firstReal = str.streams.find((s) => s.url.includes('/proxy/'));
+    assert.ok(firstReal, 'no proxied stream found');
+    assert.ok(firstReal.url.includes('/proxy/'), 'stream should use the signed proxy');
+
+    const proxied = await fetch(firstReal.url);
+    assert.equal(proxied.status, 200);
+    const body = Buffer.from(await proxied.arrayBuffer());
+    assert.equal(body[0], 0x47, 'proxy should relay MPEG-TS bytes');
+  } finally {
+    child.kill();
+    fixtureServer.close();
+  }
+});
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
