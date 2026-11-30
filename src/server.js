@@ -9,7 +9,7 @@ import { cors } from 'hono/cors';
 import { parseConfig } from './config.js';
 import { sessionsInWindow, F1_LOGO } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
-import { startHarvest, getStatus } from './harvester.js';
+import { startHarvest, getStatus, harvestConfig } from './harvester.js';
 
 const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -18,7 +18,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -332,6 +332,16 @@ function sessionMeta(s, type = 'tv', full = false) {
 // ── configure page ───────────────────────────────────────────────────────
 
 function configurePage(prefill = null) {
+  const status = getStatus();
+  const cfg = harvestConfig();
+  const refreshMs = cfg.refreshMs || 5 * 60 * 1000;
+  const nextRefreshMins = status.updatedAt
+    ? Math.max(0, Math.round((status.updatedAt + refreshMs - Date.now()) / 60000))
+    : 0;
+  const hits = status.hits ?? 0;
+  const aliveHits = status.aliveHits ?? 0;
+  const refreshIntervalMins = Math.round(refreshMs / 60000);
+
   // Defaults merged with prefill
   const p = prefill ?? {};
   const autoChecked = p.autoDiscover !== false ? 'checked' : '';
@@ -341,11 +351,6 @@ function configurePage(prefill = null) {
   const epgChecked = p.epg !== false ? 'checked' : '';
   const maxVal = p.maxStreams ?? 20;
   const waitVal = p.firstRunWaitMs ?? 7000;
-  const xtreamUrlVal = p.xtreamUrl ?? '';
-  const xtreamUserVal = p.xtreamUser ?? '';
-  const xtreamPassVal = p.xtreamPass ?? '';
-  const m3uUrlVal = p.m3uUrl ?? '';
-  const xmltvUrlVal = p.xmltvUrl ?? '';
 
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>F1 Live \u2014 Configure</title>
@@ -657,6 +662,53 @@ function configurePage(prefill = null) {
     color: var(--md-sys-color-on-surface);
     font-weight: 500;
   }
+
+  .stats-card {
+    background: var(--md-sys-color-surface);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: var(--md-sys-shape-corner-large);
+    padding: 20px 24px;
+    margin-top: 24px;
+    box-shadow: var(--md-sys-elevation-level1);
+  }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 16px;
+  }
+  .stat-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px;
+    background: var(--md-sys-color-surface-variant);
+    border-radius: var(--md-sys-shape-corner-medium);
+    border: 1px solid transparent;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .stat-item:hover {
+    border-color: var(--md-sys-color-outline);
+    background: var(--md-sys-color-surface);
+  }
+  .stat-label {
+    font: 500 12px/1.3 'Roboto', system-ui, sans-serif;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+    color: var(--md-sys-color-on-surface-variant);
+  }
+  .stat-value {
+    font: 700 20px/1.2 'Roboto', system-ui, sans-serif;
+    letter-spacing: -0.3px;
+    color: var(--md-sys-color-on-surface);
+  }
+  .stat-value .unit-sm {
+    display: block;
+    font: 400 12px/1.3 'Roboto', system-ui, sans-serif;
+    color: var(--md-sys-color-on-surface-variant);
+    margin-top: 2px;
+  }
+  .stat-accent { color: var(--md-sys-color-primary); }
+  .stat-ok { color: #4ade80; }
 </style></head><body>
 <h1>F1 <span>Live</span></h1>
 <p class="lead">Stream Formula 1 in Stremio, Nuvio and AIOStreams</p>
@@ -692,37 +744,27 @@ function configurePage(prefill = null) {
 
 <div class="divider" style="margin: 16px 0;"></div>
 
-<div class="card">
-  <h3>Custom source (optional)</h3>
-  <p style="font-size:13px;color:var(--md-sys-color-on-surface-variant);margin:0 0 12px;">
-    Provide your own IPTV source for guaranteed F1 streams. The addon will use this instead of auto-discovery.
-  </p>
-  <div class="field">
-    <label>M3U playlist URL</label>
-    <input type="text" id="m3uUrl" value="${m3uUrlVal}" placeholder="https://example.com/playlist.m3u">
-  </div>
-  <div class="field">
-    <label>XMLTV EPG URL (optional)</label>
-    <input type="text" id="xmltvUrl" value="${xmltvUrlVal}" placeholder="https://example.com/epg.xml">
-  </div>
-  <div class="row">
-    <div class="field">
-      <label>Xtream portal URL</label>
-      <input type="text" id="xtreamUrl" value="${xtreamUrlVal}" placeholder="http://portal:8080">
-    </div>
-    <div class="field">
-      <label>Xtream username</label>
-      <input type="text" id="xtreamUser" value="${xtreamUserVal}" placeholder="username">
-    </div>
-  </div>
-  <div class="field">
-    <label>Xtream password</label>
-    <input type="password" id="xtreamPass" value="${xtreamPassVal}" placeholder="password" autocomplete="current-password">
-  </div>
-</div>
-
 <button class="btn btn-primary btn-generate" onclick="build()">Generate Install Links</button>
 <div id="result"></div>
+
+<div class="divider"></div>
+
+<div class="stats-card">
+  <div class="stats-grid">
+    <div class="stat-item">
+      <span class="stat-label">Next refresh</span>
+      <span class="stat-value">${nextRefreshMins} min<br><span class="unit-sm">(Interval: ${refreshIntervalMins} min)</span></span>
+    </div>
+    <div class="stat-item">
+      <span class="stat-label">Streams found</span>
+      <span class="stat-value stat-accent">${hits}</span>
+    </div>
+    <div class="stat-item">
+      <span class="stat-label">Streams alive</span>
+      <span class="stat-value stat-ok">${aliveHits}</span>
+    </div>
+  </div>
+</div>
 
 <div class="divider"></div>
 
@@ -767,15 +809,14 @@ function build(){
     epg: document.getElementById('epg').checked,
     maxStreams: Number(document.getElementById('max').value) || 20,
     firstRunWaitMs: Number(document.getElementById('wait').value) || 0,
-    xtreamUrl: document.getElementById('xtreamUrl').value.trim(),
-    xtreamUser: document.getElementById('xtreamUser').value.trim(),
-    xtreamPass: document.getElementById('xtreamPass').value,
-    m3uUrl: document.getElementById('m3uUrl').value.trim(),
-    xmltvUrl: document.getElementById('xmltvUrl').value.trim()
+    xtreamUrl: '',
+    xtreamUser: '',
+    xtreamPass: '',
+    m3uUrl: '',
+    xmltvUrl: ''
   };
-  const hasCustomSource = cfg.m3uUrl || (cfg.xtreamUrl && cfg.xtreamUser);
-  if (!cfg.autoDiscover && !hasCustomSource) {
-    alert('Enable auto-discovery or add a custom source (M3U or Xtream portal).'); return;
+  if (!cfg.autoDiscover) {
+    alert('Enable auto-discovery or add a custom source via the install URL.'); return;
   }
   const base = location.origin;
   const path = cfg.autoDiscover && !cfg.redditCatalog && !cfg.strictEnglish
