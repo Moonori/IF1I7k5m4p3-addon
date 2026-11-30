@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.5';
+const VERSION = '0.4.6';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -336,6 +336,7 @@ function configurePage(prefill = null) {
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>F1 Live \u2014 Configure</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/png" href="https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/f1.png&w=200&h=200">
 <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {
