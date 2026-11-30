@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -572,14 +572,6 @@ function configurePage(prefill = null) {
     transition: box-shadow 0.15s ease, background 0.15s ease, transform 0.1s ease, border-color 0.15s ease;
     text-decoration: none;
   }
-  .btn-sm {
-    height: 40px;
-    padding: 0 16px;
-    font: 500 14px/1 'Roboto', system-ui, sans-serif;
-    letter-spacing: 0.25px;
-    width: auto;
-    margin-top: 8px;
-  }
   .btn:hover { box-shadow: var(--md-sys-elevation-level2); }
   .btn:active { transform: scale(0.99); box-shadow: var(--md-sys-elevation-level1); }
   .btn:focus-visible {
@@ -591,6 +583,12 @@ function configurePage(prefill = null) {
     color: var(--md-sys-color-on-primary);
   }
   .btn-primary:hover { background: #c50500; }
+  /* Full-width action above the install links, matching the copy button. */
+  .btn-generate {
+    width: 100%;
+    background: #a50000;
+  }
+  .btn-generate:hover { background: #8c0000; }
   .btn-secondary {
     background: var(--md-sys-color-secondary-container);
     color: var(--md-sys-color-on-secondary-container);
@@ -732,7 +730,7 @@ function configurePage(prefill = null) {
   </div>
 </div>
 
-<button class="btn btn-primary btn-sm" onclick="build()">Generate Install Links</button>
+<button class="btn btn-primary btn-generate" onclick="build()">Generate Install Links</button>
 <div id="result"></div>
 
 <div class="divider"></div>
