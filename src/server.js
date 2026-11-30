@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.7';
+const VERSION = '0.4.8';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -332,6 +332,11 @@ function configurePage(prefill = null) {
   const epgChecked = p.epg !== false ? 'checked' : '';
   const maxVal = p.maxStreams ?? 20;
   const waitVal = p.firstRunWaitMs ?? 7000;
+  const xtreamUrlVal = p.xtreamUrl ?? '';
+  const xtreamUserVal = p.xtreamUser ?? '';
+  const xtreamPassVal = p.xtreamPass ?? '';
+  const m3uUrlVal = p.m3uUrl ?? '';
+  const xmltvUrlVal = p.xmltvUrl ?? '';
 
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>F1 Live \u2014 Configure</title>
@@ -728,6 +733,37 @@ function configurePage(prefill = null) {
   </div>
 </div>
 
+<div class="divider" style="margin: 16px 0;"></div>
+
+<div class="card">
+  <h3>Custom source (optional)</h3>
+  <p style="font-size:13px;color:var(--md-sys-color-on-surface-variant);margin:0 0 12px;">
+    Provide your own IPTV source for guaranteed F1 streams. The addon will use this instead of auto-discovery.
+  </p>
+  <div class="field">
+    <label>M3U playlist URL</label>
+    <input type="text" id="m3uUrl" value="${m3uUrlVal}" placeholder="https://example.com/playlist.m3u">
+  </div>
+  <div class="field">
+    <label>XMLTV EPG URL (optional)</label>
+    <input type="text" id="xmltvUrl" value="${xmltvUrlVal}" placeholder="https://example.com/epg.xml">
+  </div>
+  <div class="row">
+    <div class="field">
+      <label>Xtream portal URL</label>
+      <input type="text" id="xtreamUrl" value="${xtreamUrlVal}" placeholder="http://portal:8080">
+    </div>
+    <div class="field">
+      <label>Xtream username</label>
+      <input type="text" id="xtreamUser" value="${xtreamUserVal}" placeholder="username">
+    </div>
+  </div>
+  <div class="field">
+    <label>Xtream password</label>
+    <input type="password" id="xtreamPass" value="${xtreamPassVal}" placeholder="password" autocomplete="current-password">
+  </div>
+</div>
+
 <button class="btn btn-primary btn-generate" onclick="build()">Generate Install Links</button>
 <div id="result"></div>
 
@@ -793,14 +829,15 @@ function build(){
     epg: document.getElementById('epg').checked,
     maxStreams: Number(document.getElementById('max').value) || 20,
     firstRunWaitMs: Number(document.getElementById('wait').value) || 0,
-    xtreamUrl: '',
-    xtreamUser: '',
-    xtreamPass: '',
-    m3uUrl: '',
-    xmltvUrl: ''
+    xtreamUrl: document.getElementById('xtreamUrl').value.trim(),
+    xtreamUser: document.getElementById('xtreamUser').value.trim(),
+    xtreamPass: document.getElementById('xtreamPass').value,
+    m3uUrl: document.getElementById('m3uUrl').value.trim(),
+    xmltvUrl: document.getElementById('xmltvUrl').value.trim()
   };
-  if (!cfg.autoDiscover) {
-    alert('Enable auto-discovery or add a custom source via the install URL.'); return;
+  const hasCustomSource = cfg.m3uUrl || (cfg.xtreamUrl && cfg.xtreamUser);
+  if (!cfg.autoDiscover && !hasCustomSource) {
+    alert('Enable auto-discovery or add a custom source (M3U or Xtream portal).'); return;
   }
   const base = location.origin;
   const path = cfg.autoDiscover && !cfg.redditCatalog && !cfg.strictEnglish
