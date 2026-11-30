@@ -812,10 +812,13 @@ function build(){
     : '/' + b64url(JSON.stringify(cfg)) + '/manifest.json';
   const addonUrl = base + path;
   const stremio = 'stremio://' + addonUrl.replace(/^https?:\\/\\//,'');
+  // Stremio Web opens the addon-install dialog for #/addons?addon=<manifest>.
+  // Without the route it just loads the raw manifest JSON in a new tab.
+  const stremioWeb = 'https://web.stremio.com/#/addons?addon=' + encodeURIComponent(addonUrl);
   document.getElementById('result').innerHTML =
     '<div class="button-group">' +
       '<a class="btn btn-primary" href="' + stremio + '">Install to Stremio Desktop</a>' +
-      '<a class="btn btn-secondary" href="' + addonUrl + '" target="_blank">Install to Stremio Web</a>' +
+      '<a class="btn btn-secondary" href="' + stremioWeb + '" target="_blank" rel="noopener">Install to Stremio Web</a>' +
     '</div>' +
     '<button class="btn btn-outline" id="copyBtn" data-url="' + addonUrl + '" onclick="copyManifestUrl()">Copy manifest URL</button>';
 }
