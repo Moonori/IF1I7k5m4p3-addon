@@ -31,7 +31,7 @@ const CONFIG = {
   targetPortals: intEnv('F1_TARGET_PORTALS', 10),
   maxVerify: intEnv('F1_MAX_VERIFY', 500),
   maxPerPortal: intEnv('F1_MAX_PER_PORTAL', 15),
-  refreshMs: intEnv('F1_REFRESH_MS', 30 * 60 * 1000),
+  refreshMs: intEnv('F1_REFRESH_MS', 5 * 60 * 1000),
   verifyConcurrency: intEnv('F1_VERIFY_CONCURRENCY', 8),
   probeConcurrency: intEnv('F1_PROBE_CONCURRENCY', 24),
   probe: boolEnv('F1_PROBE', true),

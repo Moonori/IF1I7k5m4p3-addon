@@ -9,13 +9,16 @@ import { cors } from 'hono/cors';
 import { parseConfig } from './config.js';
 import { sessionsInWindow, F1_LOGO } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
-import { startHarvest, getStatus, harvestConfig } from './harvester.js';
+import { startHarvest, getStatus } from './harvester.js';
 
 const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
+// Admin secret for /admin/refresh. Required — the endpoint is disabled when unset.
+const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
+
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.8';
+const VERSION = '0.5.0';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -89,6 +92,22 @@ app.get('/manifest.json', (c) => c.json(manifest()));
 app.get('/status', async (c) => {
   if (c.req.query('refresh')) startHarvest({ force: true });
   return c.json(getStatus());
+});
+
+// ── admin: force a harvest right now ─────────────────────────────────────
+// Visit /admin/refresh?token=<F1_ADMIN_TOKEN>. Disabled (404) when
+// F1_ADMIN_TOKEN is not configured.
+app.get('/admin/refresh', (c) => {
+  if (!ADMIN_TOKEN) return c.json({ error: 'admin endpoint disabled (F1_ADMIN_TOKEN not set)' }, 404);
+  if (c.req.query('token') !== ADMIN_TOKEN) return c.json({ error: 'unauthorized' }, 401);
+  startHarvest({ force: true }).catch((e) => console.error(`[harvest] ${e.message}`));
+  const status = getStatus();
+  return c.json({
+    ok: true,
+    message: 'Harvest started. Poll /status until running=false.',
+    running: status.running,
+    statusUrl: `${new URL(c.req.url).origin}/status`,
+  });
 });
 
 // Human-readable sanity check: what the addon advertises and which sessions it
@@ -313,16 +332,6 @@ function sessionMeta(s, type = 'tv', full = false) {
 // ── configure page ───────────────────────────────────────────────────────
 
 function configurePage(prefill = null) {
-  const status = getStatus();
-  const cfg = harvestConfig();
-  const refreshMs = cfg.refreshMs || 30 * 60 * 1000;
-  const nextRefreshMins = status.updatedAt
-    ? Math.max(0, Math.round((status.updatedAt + refreshMs - Date.now()) / 60000))
-    : 0;
-  const hits = status.hits ?? 0;
-  const aliveHits = status.aliveHits ?? 0;
-  const refreshIntervalMins = Math.round(refreshMs / 60000);
-
   // Defaults merged with prefill
   const p = prefill ?? {};
   const autoChecked = p.autoDiscover !== false ? 'checked' : '';
@@ -648,58 +657,6 @@ function configurePage(prefill = null) {
     color: var(--md-sys-color-on-surface);
     font-weight: 500;
   }
-
-  .stats-card {
-    background: var(--md-sys-color-surface);
-    border: 1px solid var(--md-sys-color-outline-variant);
-    border-radius: var(--md-sys-shape-corner-large);
-    padding: 20px 24px;
-    margin-top: 24px;
-    box-shadow: var(--md-sys-elevation-level1);
-  }
-  .stats-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-    gap: 16px;
-  }
-  .stat-item {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 12px;
-    background: var(--md-sys-color-surface-variant);
-    border-radius: var(--md-sys-shape-corner-medium);
-    border: 1px solid transparent;
-    transition: border-color 0.15s ease, background 0.15s ease;
-  }
-  .stat-item:hover {
-    border-color: var(--md-sys-color-outline);
-    background: var(--md-sys-color-surface);
-  }
-  .stat-label {
-    font: 500 12px/1.3 'Roboto', system-ui, sans-serif;
-    letter-spacing: 0.4px;
-    text-transform: uppercase;
-    color: var(--md-sys-color-on-surface-variant);
-  }
-  .stat-value {
-    font: 700 20px/1.2 'Roboto', system-ui, sans-serif;
-    letter-spacing: -0.3px;
-    color: var(--md-sys-color-on-surface);
-  }
-  .stat-value .unit {
-    font: 500 14px/1.3 'Roboto', system-ui, sans-serif;
-    color: var(--md-sys-color-on-surface-variant);
-    margin-left: 4px;
-  }
-  .stat-value .unit-sm {
-    display: block;
-    font: 400 12px/1.3 'Roboto', system-ui, sans-serif;
-    color: var(--md-sys-color-on-surface-variant);
-    margin-top: 2px;
-  }
-  .stat-accent { color: var(--md-sys-color-primary); }
-  .stat-ok { color: #4ade80; }
 </style></head><body>
 <h1>F1 <span>Live</span></h1>
 <p class="lead">Stream Formula 1 in Stremio, Nuvio and AIOStreams</p>
@@ -766,25 +723,6 @@ function configurePage(prefill = null) {
 
 <button class="btn btn-primary btn-generate" onclick="build()">Generate Install Links</button>
 <div id="result"></div>
-
-<div class="divider"></div>
-
-<div class="stats-card">
-  <div class="stats-grid">
-    <div class="stat-item">
-      <span class="stat-label">Next refresh</span>
-      <span class="stat-value">${nextRefreshMins} min<br><span class="unit-sm">(Interval: ${refreshIntervalMins} min)</span></span>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">Streams found</span>
-      <span class="stat-value stat-accent">${hits}</span>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">Streams alive</span>
-      <span class="stat-value stat-ok">${aliveHits}</span>
-    </div>
-  </div>
-</div>
 
 <div class="divider"></div>
 
@@ -870,11 +808,16 @@ serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info) => {
   if (process.env.F1_AUTO_START !== '0') {
     startHarvest().catch((e) => console.error(`[harvest] ${e.message}`));
   }
-  // Background harvest scheduler: runs every F1_REFRESH_MS (default 30 min)
-  const refreshMs = Number(process.env.F1_REFRESH_MS) || 30 * 60 * 1000;
+  // Background harvest scheduler: force-scans every F1_REFRESH_MS (default 5 min)
+  // and logs the outcome so the container logs show each cycle.
+  const refreshMs = Number(process.env.F1_REFRESH_MS) || 5 * 60 * 1000;
   setInterval(() => {
     console.log('[scheduler] Running scheduled harvest...');
-    startHarvest({ force: true }).catch((e) => console.error(`[harvest] ${e.message}`));
+    startHarvest({ force: true })
+      .then((state) => {
+        console.log(`[scheduler] harvest done: hits=${state.hits.length} alive=${state.hits.filter((h) => h.alive).length} updatedAt=${new Date(state.updatedAt).toISOString()}`);
+      })
+      .catch((e) => console.error(`[scheduler] harvest failed: ${e.message}`));
   }, refreshMs);
   console.log(`[scheduler] Harvest scheduled every ${Math.round(refreshMs / 60000)} minutes`);
 });

@@ -495,12 +495,13 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     assert.ok(race, `expected Abu Dhabi race, got ${cat.metas.map((m) => m.name).join(' | ')}`);
 
     const str = await (await fetch(`${base}/stream/tv/${race.id}.json`)).json();
-    assert.ok(str.streams.length >= 2, `expected auto streams + info; logs: ${logs()}`);
+    assert.ok(str.streams.length >= 1, `expected auto streams; logs: ${logs()}`);
+    assert.ok(!str.streams.some((s) => s.url === 'about:blank'), 'info dummy stream should be removed');
     const names = str.streams.map((s) => s.name).join(' | ');
     assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
     assert.ok(!names.includes('beIN SPORTS 2'), 'Arabic feed should be filtered');
     assert.ok(!names.includes('CNN'), 'non-F1 feed should be filtered');
-    // First stream is the info dummy; the real ones point straight at the portal.
+    // The real streams point straight at the portal.
     const firstReal = str.streams.find((s) => s.url.startsWith('http://127.0.0.1:'));
     assert.ok(firstReal, 'no direct stream URL found');
     assert.ok(firstReal.url.includes('/live/u/p/'), `unexpected stream URL: ${firstReal.url}`);

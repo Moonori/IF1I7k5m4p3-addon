@@ -11,7 +11,6 @@ import {
   qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
-import { getStatus as getHarvestStatus } from './harvester.js';
 import { buildStream, displayName } from './format.js';
 
 const PROBE_CONCURRENCY = 12;
@@ -127,30 +126,11 @@ export async function findSessionStreams(cfg, session, { fast = true } = {}) {
   const live = session?.start?.getTime() <= now && session?.end?.getTime() >= now;
   const limit = Math.max(1, Math.min(50, Number(cfg.maxStreams) || 20));
   // Streams point straight at the portal: the addon never relays video bytes.
-  const streams = unique.slice(0, limit).map((f) => buildStream(f, {
+  return unique.slice(0, limit).map((f) => buildStream(f, {
     url: f.url,
     live,
     session,
   }));
-
-  // Prepend an informational dummy stream (non-playable)
-  const harvest = getHarvestStatus();
-  const total = harvest.hits ?? 0;
-  const alive = harvest.aliveHits ?? 0;
-  const ageSec = harvest.ageSeconds ?? 0;
-  const ageLabel = ageSec > 0
-    ? `${Math.round(ageSec / 60)} min ago`
-    : 'never';
-  const infoStream = buildInfoStream(total, alive, ageLabel);
-  return [infoStream, ...streams];
-}
-
-function buildInfoStream(total, alive, ageLabel) {
-  return {
-    name: '📊  Stream status',
-    description: `Found ${total} · Alive ${alive} · Refreshed ${ageLabel}`,
-    url: 'about:blank',
-  };
 }
 
 function dedupe(list) {

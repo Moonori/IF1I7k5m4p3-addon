@@ -29,7 +29,8 @@ The bare `/manifest.json` URL works too with the default configuration.
 | `/<config>/catalog/{movie,tv}/f1.json` | Session catalog |
 | `/<config>/meta/{movie,tv}/<id>.json` | Session details |
 | `/<config>/stream/{movie,tv}/<id>.json` | Stream list for a session |
-| `/status` | Harvester status JSON |
+| `/status` | Harvester status JSON (`?refresh=1` also forces a scan) |
+| `/admin/refresh?token=<F1_ADMIN_TOKEN>` | Admin: force a harvest now (requires `F1_ADMIN_TOKEN`) |
 | `/debug` | Manifest/session/request diagnostics |
 
 Sessions are exposed as both `movie` and `tv` items with the same IDs, so the
@@ -64,6 +65,9 @@ the full list and defaults. The important ones for deployment:
   `data/secret` (0600) if unset. Rotating it resets the cached feeds.
 - `PORT` / `HOST` — HTTP listener.
 - `F1_AUTO_START=0` — disable the startup scan.
+- `F1_REFRESH_MS` — background harvest interval (default `300000` = 5 min).
+- `F1_ADMIN_TOKEN` — unlocks `GET /admin/refresh?token=<value>`, which forces a
+  harvest immediately. The endpoint is disabled when unset.
 
 ## Security notes
 
