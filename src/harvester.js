@@ -229,10 +229,27 @@ async function scan() {
     state.stats.channelsScanned = unique.length;
 
     if (CONFIG.probe) {
-      unique = await mapLimited(unique, CONFIG.probeConcurrency, async (h) => ({
-        ...h,
-        alive: await isAlive(h.url),
-      }));
+      // IPTV portals commonly enforce max_connections=1. Probing every feed of
+      // a portal at once gets the account banned and poisons the cache with
+      // feeds that answer 401 a minute later. Probe one feed per host at a
+      // time, while different hosts still run in parallel.
+      const hosts = new Map();
+      for (const h of unique) {
+        let host = '?';
+        try { host = new URL(h.url).host; } catch { /* keep fallback */ }
+        if (!hosts.has(host)) hosts.set(host, []);
+        hosts.get(host).push(h);
+      }
+      const perHost = await mapLimited(
+        [...hosts.values()],
+        Math.max(1, Math.min(4, CONFIG.probeConcurrency)),
+        async (group) => {
+          const probed = [];
+          for (const h of group) probed.push({ ...h, alive: await isAlive(h.url) });
+          return probed;
+        },
+      );
+      unique = perHost.flat();
     } else {
       unique = unique.map((h) => ({ ...h, alive: true }));
     }

@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.3.5';
+const VERSION = '0.3.6';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`

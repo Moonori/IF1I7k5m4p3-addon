@@ -1,6 +1,6 @@
 {
   "name": "IF1I7k5m4p3-addon",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Stremio addon that auto-discovers live Formula 1 streams from public IPTV portals.",
   "type": "module",
   "main": "src/server.js",
