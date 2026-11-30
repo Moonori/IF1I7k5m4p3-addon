@@ -15,7 +15,7 @@ const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.4.1';
+const VERSION = '0.4.3';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -699,7 +699,7 @@ function configurePage(prefill = null) {
   .stat-ok { color: #4ade80; }
 </style></head><body>
 <h1>F1 <span>Live</span></h1>
-<p class="lead">Stream Formula 1 in Stremio, Nuvio and AIOStreams</p>
+<p class="lead">Ready to enter the cockpit?</p>
 <div class="divider" style="margin: 16px 0;"></div>
 
 <div class="card promo-card">
