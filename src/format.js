@@ -153,21 +153,6 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
   };
 }
 
-// AIOStreams fetches addons server-side with undici's default user agent. It
-// ignores our row order and re-sorts every stream by parsed resolution/quality,
-// so the stats row would otherwise sit among the "Unknown quality" feeds.
-const AIO_STREAMS_USER_AGENT = /^undici\b/i;
-
-// Sort hint appended to the description for AIOStreams only. Its parser reads
-// resolution/quality from the description text, so these two tokens rank the
-// stats row with the 4K releases. Stremio/Nuvio never see them.
-const AIO_SORT_HINT = '2160p REMUX';
-
-/** True when the request comes from AIOStreams rather than a player. */
-export function isAIOStreamsRequest(userAgent) {
-  return AIO_STREAMS_USER_AGENT.test(String(userAgent ?? '').trim());
-}
-
 /**
  * Non-playable "status" row shown at the top of every stream list.
  *
@@ -176,11 +161,8 @@ export function isAIOStreamsRequest(userAgent) {
  * the next scheduled refresh. Deliberately no `title` and no `behaviorHints`:
  * Stremio aliases `title` to `description` and drops the whole list if both are
  * present, and hints are unnecessary here.
- *
- * Pass `aiostreams: true` to append the sort hint AIOStreams needs to keep this
- * row at the top of its re-sorted list.
  */
-export function buildStatusStream(status, { aiostreams = false } = {}) {
+export function buildStatusStream(status) {
   const hits = Number(status?.hits ?? 0) || 0;
   const alive = Number(status?.aliveHits ?? 0) || 0;
   const refreshMinutes = Number(status?.config?.refreshMinutes ?? 5) || 5;
@@ -196,8 +178,7 @@ export function buildStatusStream(status, { aiostreams = false } = {}) {
 
   return {
     name: '📊 Stream Stats',
-    description: `Streams found ${hits} · Alive ${alive} · ${refreshText} — Tap for a TorBox Referral`
-      + (aiostreams ? ` · ${AIO_SORT_HINT}` : ''),
+    description: `Streams found ${hits} · Alive ${alive} · ${refreshText} — Tap for a TorBox Referral`,
     externalUrl: TORBOX_REFERRAL,
   };
 }

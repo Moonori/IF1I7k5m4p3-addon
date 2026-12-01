@@ -39,13 +39,11 @@ function epgCached(key, loader) {
  *
  * The list starts with one non-playable status row (see `buildStatusStream`).
  * Stremio opens its `externalUrl` in a browser, so it acts as a clickable
- * TorBox referral that also reports the live harvest counters. AIOStreams
- * re-sorts the list by quality, so `options.aiostreams` adds a sort hint that
- * keeps the row first there.
+ * TorBox referral that also reports the live harvest counters.
  */
 export async function findSessionStreams(cfg, session, options = {}) {
   const streams = await findRealSessionStreams(cfg, session, options);
-  return [buildStatusStream(getStatus(), { aiostreams: options.aiostreams }), ...streams];
+  return [buildStatusStream(getStatus()), ...streams];
 }
 
 /**
