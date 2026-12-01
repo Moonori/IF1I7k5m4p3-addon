@@ -8,7 +8,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { readFileSync } from 'node:fs';
 import { parseConfig } from './config.js';
-import { sessionsInWindow, F1_LOGO } from './espn.js';
+import { sessionsInWindow } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
 import { TORBOX_REFERRAL } from './format.js';
@@ -20,7 +20,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.8';
+const VERSION = '0.5.9';
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
 // derived from the request on every host; PUBLIC_BASE_URL is only an optional
@@ -28,13 +28,15 @@ const VERSION = '0.5.8';
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 const FALLBACK_BASE_URL = 'https://f290f50675d2-f1live.baby-beamup.club';
 
-// Two F1 wordmarks served by this addon:
-//  · padded (3840×2160) → small addon tile in Stremio/Nuvio/AIOStreams
-//  · wide (3840×960)    → meta header logo and configure-page favicon
+// The single F1 wordmark (3840×2160, transparent) used for every image this
+// addon exposes: addon tile, meta logo, poster, background and favicon. Served
+// from this addon so it cannot break from hotlink protection or a dead CDN.
 const F1_LOGO_PNG = readFileSync(new URL('../public/f1-logo.png', import.meta.url));
-const F1_LOGO_WIDE_PNG = readFileSync(new URL('../public/f1-logo-wide.png', import.meta.url));
 const LOGO_PATH = '/logo.png';
-const WIDE_LOGO_PATH = '/logo-wide.png';
+// Kept as an alias for clients that cached a meta response pointing here in
+// v0.5.7/v0.5.8; it now serves the same unified logo.
+const LEGACY_LOGO_PATH = '/logo-wide.png';
+const FALLBACK_LOGO = `${FALLBACK_BASE_URL}${LOGO_PATH}`;
 
 /**
  * Absolute origin for the current request. Orders of preference:
@@ -65,8 +67,8 @@ function publicBase(c) {
   return FALLBACK_BASE_URL;
 }
 
-function logoUrl(base, path = LOGO_PATH) {
-  return `${base}${path}`;
+function logoUrl(base) {
+  return `${base}${LOGO_PATH}`;
 }
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
@@ -84,10 +86,10 @@ app.use('/*', cors());
 // only live JSON/HTML, so nothing is cacheable.
 app.use('*', async (c, next) => {
   await next();
-  // The logos are immutable content, so they keep their own long-lived cache
-  // headers instead of the global no-store.
+  // The logo is immutable content, so it keeps its own long-lived cache header
+  // instead of the global no-store.
   const pathname = new URL(c.req.url).pathname;
-  if (pathname === LOGO_PATH || pathname === WIDE_LOGO_PATH) return;
+  if (pathname === LOGO_PATH || pathname === LEGACY_LOGO_PATH) return;
   c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   c.header('CDN-Cache-Control', 'no-store');
   c.header('Cloudflare-CDN-Cache-Control', 'no-store');
@@ -124,8 +126,8 @@ function manifest(base = '') {
     version: VERSION,
     name: 'F1 Live',
     description: 'Ready to enter the cockpit?',
-    logo: base ? logoUrl(base) : F1_LOGO,
-    background: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/f1.png&w=1200&h=675',
+    logo: base ? logoUrl(base) : FALLBACK_LOGO,
+    background: base ? logoUrl(base) : FALLBACK_LOGO,
     types: TYPES,
     resources: ['catalog', 'meta', 'stream'],
     idPrefixes: ['f1es'],
@@ -155,9 +157,7 @@ app.get('/:config/configure', (c) => {
 });
 app.get('/manifest.json', (c) => c.json(manifest(publicBase(c))));
 
-// F1 wordmarks served by this addon so they cannot break from hotlink
-// protection or a dead CDN. The padded 4K one is the addon tile icon; the wide
-// 4K one is the meta header logo and the configure-page favicon.
+// The F1 wordmark served by this addon, used for every image surface.
 function png(c, buffer) {
   return c.body(buffer, 200, {
     'Content-Type': 'image/png',
@@ -165,7 +165,7 @@ function png(c, buffer) {
   });
 }
 app.get(LOGO_PATH, (c) => png(c, F1_LOGO_PNG));
-app.get(WIDE_LOGO_PATH, (c) => png(c, F1_LOGO_WIDE_PNG));
+app.get(LEGACY_LOGO_PATH, (c) => png(c, F1_LOGO_PNG));
 
 app.get('/status', async (c) => {
   if (c.req.query('refresh')) startHarvest({ force: true });
@@ -314,7 +314,7 @@ async function catalogHandler(c, cfg, type, extra = new URLSearchParams()) {
         .toLowerCase().includes(search));
   }
 
-  return c.json({ metas: list.map((s) => sessionMeta(s, type, false, logoUrl(publicBase(c), WIDE_LOGO_PATH))) }, 200, {
+  return c.json({ metas: list.map((s) => sessionMeta(s, type, false, logoUrl(publicBase(c)))) }, 200, {
     'cache-control': 'max-age=60',
   });
 }
@@ -323,7 +323,7 @@ async function metaHandler(c, cfg, type) {
   if (!cfg) return c.json({ meta: null }, 404);
   const s = await findSession(pathParam(c, 'id'));
   if (!s) return c.json({ meta: null }, 404);
-  return c.json({ meta: sessionMeta(s, type, true, logoUrl(publicBase(c), WIDE_LOGO_PATH)) }, 200, { 'cache-control': 'max-age=120' });
+  return c.json({ meta: sessionMeta(s, type, true, logoUrl(publicBase(c))) }, 200, { 'cache-control': 'max-age=120' });
 }
 
 async function streamHandler(c, cfg) {
@@ -367,7 +367,7 @@ async function findSession(id) {
   return list.find((s) => s.id === id) ?? null;
 }
 
-function sessionMeta(s, type = 'tv', full = false, logo = F1_LOGO) {
+function sessionMeta(s, type = 'tv', full = false, logo = FALLBACK_LOGO) {
   const now = Date.now();
   const startIso = s.start.toISOString();
   const endIso = s.end.toISOString();
@@ -376,9 +376,10 @@ function sessionMeta(s, type = 'tv', full = false, logo = F1_LOGO) {
     id: s.id,
     type,
     name: `${s.shortName} — ${s.label}`,
-    poster: s.leagueLogo || F1_LOGO,
-    posterShape: type === 'tv' ? 'square' : 'poster',
-    background: s.leagueLogo || F1_LOGO,
+    poster: logo,
+    // The wordmark is 16:9, so ask clients not to crop it to a 2:3 poster.
+    posterShape: type === 'tv' ? 'square' : 'landscape',
+    background: logo,
     logo,
     description:
       `${s.raceName} · ${s.label}\n`
@@ -436,7 +437,7 @@ function configurePage(prefill = null) {
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>F1 Live \u2014 Configure</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" type="image/png" href="/logo-wide.png">
+<link rel="icon" type="image/png" href="/logo.png">
 <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {

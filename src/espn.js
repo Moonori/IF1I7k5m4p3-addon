@@ -17,9 +17,6 @@ const RETRY_AFTER_FAILURE_MS = 60 * 1000;
 const cache = new Map(); // 'scoreboard' -> { at, data }
 let lastGood = [];
 
-export const F1_LOGO =
-  'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/f1.png&w=200&h=200';
-
 const SESSION_LABELS = {
   FP1: 'Practice 1', FP2: 'Practice 2', FP3: 'Practice 3',
   Qual: 'Qualifying', Race: 'Race', SS: 'Sprint Shootout', SR: 'Sprint'
@@ -77,7 +74,6 @@ function inWindow(data, from, to) {
 }
 
 export function parseScoreboard(body) {
-  const leagueLogo = body?.leagues?.[0]?.logos?.[0]?.href ?? null;
   const out = [];
   for (const ev of body?.events ?? []) {
     const raceName = cleanName(ev.name ?? ev.shortName ?? 'Grand Prix');
@@ -110,7 +106,6 @@ export function parseScoreboard(body) {
         end: end ? new Date(end) : defaultEnd(start, type),
         state,
         broadcasts,
-        leagueLogo: leagueLogo ?? F1_LOGO
       });
     }
   }
