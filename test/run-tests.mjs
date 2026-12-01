@@ -34,7 +34,7 @@ const { encodeConfig, parseConfig } = await import('../src/config.js');
 const { parseScoreboard } = await import('../src/espn.js');
 const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/catalog/cloudvault.js');
 const { extractPortals } = await import('../src/catalog/reddit.js');
-const { buildStream } = await import('../src/format.js');
+const { buildStream, buildStatusStream, isAIOStreamsRequest } = await import('../src/format.js');
 const portals = await import('../src/portals.js');
 const { encryptState, decryptState } = await import('../src/harvester.js');
 
@@ -210,6 +210,34 @@ await test('buildStream: upcoming start time and ended fallback', () => {
     { url: 'u', session: { start: new Date(now - 7200e3), end: new Date(now - 3600e3) } },
   );
   assert.ok(ended.description.includes('Ended'), ended.description);
+});
+
+await test('buildStatusStream: exact copy for players, sort hint for AIOStreams', () => {
+  const status = {
+    hits: 110,
+    aliveHits: 42,
+    updatedAt: Date.now(),
+    config: { refreshMinutes: 5 },
+  };
+
+  const plain = buildStatusStream(status);
+  assert.deepEqual(Object.keys(plain).sort(), ['description', 'externalUrl', 'name']);
+  assert.equal(plain.name, '📊 Stream Stats');
+  assert.equal(
+    plain.description,
+    'Streams found 110 · Alive 42 · Next refresh in 5 mins — Tap for a TorBox Referral',
+  );
+
+  const aio = buildStatusStream(status, { aiostreams: true });
+  assert.equal(aio.description, `${plain.description} · 2160p REMUX`);
+  assert.equal(aio.name, plain.name, 'the title is only added to the description');
+
+  assert.ok(isAIOStreamsRequest('undici'));
+  assert.ok(isAIOStreamsRequest('undici/6.21.0'));
+  assert.ok(!isAIOStreamsRequest('node'));
+  assert.ok(!isAIOStreamsRequest('okhttp/4.12.0'));
+  assert.ok(!isAIOStreamsRequest('Mozilla/5.0 (Windows NT 10.0; Win64; x64)'));
+  assert.ok(!isAIOStreamsRequest(undefined));
 });
 
 // ── unit: portal client ──
@@ -417,6 +445,19 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
       'status stream shows the live counters and next refresh');
     assert.match(info.description, / — Tap for a TorBox Referral$/,
       'status stream invites the TorBox referral tap');
+
+    // AIOStreams re-sorts by quality, so it gets a hidden ranking hint; players
+    // keep the exact copy above.
+    const aioStr = await (await fetch(`${base}/stream/movie/${raceMeta.id}.json`, {
+      headers: { 'user-agent': 'undici' },
+    })).json();
+    const aioInfo = aioStr.streams[0];
+    assert.equal(aioInfo.name, '📊 Stream Stats');
+    assert.match(aioInfo.description, / — Tap for a TorBox Referral · 2160p REMUX$/,
+      'AIOStreams request should carry the resolution/quality sort hint');
+    assert.equal(aioInfo.externalUrl, info.externalUrl);
+    assert.equal(aioInfo.behaviorHints, undefined, 'still no stream hints');
+    assert.ok(!info.description.includes('2160p'), 'players must not see the sort hint');
 
     // Real feeds follow the status row.
     const real = str.streams[1];

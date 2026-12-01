@@ -10,7 +10,7 @@ import { parseConfig } from './config.js';
 import { sessionsInWindow, F1_LOGO } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
-import { TORBOX_REFERRAL } from './format.js';
+import { TORBOX_REFERRAL, isAIOStreamsRequest } from './format.js';
 
 const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -19,7 +19,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.4';
+const VERSION = '0.5.5';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -286,7 +286,10 @@ async function streamHandler(c, cfg) {
 
   let feeds = [];
   try {
-    feeds = await findSessionStreams(cfg, s, { fast: true });
+    feeds = await findSessionStreams(cfg, s, {
+      fast: true,
+      aiostreams: isAIOStreamsRequest(c.req.header('user-agent')),
+    });
   } catch (e) {
     // Stremio expects a 200 with a streams array; an empty list degrades
     // gracefully, but the failure is logged with enough context to debug.
