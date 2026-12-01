@@ -20,17 +20,31 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.6';
+const VERSION = '0.5.7';
+
+// Public origin used in absolute URLs (manifest/meta images). BeamUp hands the
+// container only the short app slug as Host, so it cannot be derived reliably;
+// set PUBLIC_BASE_URL to override, otherwise the public BeamUp domain is used.
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+const FALLBACK_BASE_URL = 'https://f290f50675d2-f1live.baby-beamup.club';
 
 // High-resolution F1 wordmark (3840×2160, transparent) served by this addon, so
 // Stremio, Nuvio and AIOStreams all show the same crisp logo.
 const F1_LOGO_PNG = readFileSync(new URL('../public/f1-logo.png', import.meta.url));
 const LOGO_PATH = '/logo.png';
 
-/** Absolute origin for the current request (the proxy hides the real host). */
+/**
+ * Absolute origin for the current request. Prefers an explicit PUBLIC_BASE_URL,
+ * then a full (dotted) forwarded Host, and finally the configured BeamUp domain.
+ */
 function publicBase(c) {
-  const host = c.req.header('host') || new URL(c.req.url).host;
-  const proto = c.req.header('x-forwarded-proto') || 'http';
+  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
+  const forwarded = (c.req.header('x-forwarded-host') || c.req.header('host') || '')
+    .split(',')[0].trim();
+  const urlHost = new URL(c.req.url).host;
+  const host = forwarded.includes('.') ? forwarded : (urlHost.includes('.') ? urlHost : '');
+  if (!host) return FALLBACK_BASE_URL;
+  const proto = c.req.header('x-forwarded-proto') || new URL(c.req.url).protocol.replace(':', '');
   return `${proto}://${host}`;
 }
 
@@ -143,14 +157,13 @@ app.get('/admin/refresh', (c) => {
   startHarvest({ force: true }).catch((e) => console.error(`[harvest] ${e.message}`));
   const status = getStatus();
   // Behind the BeamUp/Cloudflare proxy the request URL host is the internal
-  // container address, so build the public URL from the Host header instead.
-  const host = c.req.header('host') || new URL(c.req.url).host;
-  const proto = c.req.header('x-forwarded-proto') || 'http';
+  // container address, so build the public URL from the resolved origin.
+  const statusUrl = `${publicBase(c)}/status`;
   return c.json({
     ok: true,
     message: 'Harvest started. Poll /status until running=false.',
     running: status.running,
-    statusUrl: `${proto}://${host}/status`,
+    statusUrl,
   });
 });
 
