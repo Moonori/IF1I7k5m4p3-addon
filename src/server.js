@@ -20,7 +20,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.9';
+const VERSION = '0.5.10';
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
 // derived from the request on every host; PUBLIC_BASE_URL is only an optional
@@ -142,6 +142,10 @@ function manifest(base = '') {
       configurationRequired: false,
       adult: false,
       p2p: false,
+    },
+    stremioAddonsConfig: {
+      issuer: 'https://stremio-addons.net',
+      signature: 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..QZ9F_xa5HfzjygNTzwxZiw.f5LS1uBkWJfkSiihOl01kv7QVO7FKK7hEsPhLAHIlW7agHzNVsGwC5sWqrqUgfZ1MvmjEbXq1lvsZdhrf-KFc799x9PfcFbn0N_e7A6_k7HHDpC8tzxcT8DvxwnJTEdu.Iav3ZLgPFQMhBS4Djl1Jig',
     },
   };
 }

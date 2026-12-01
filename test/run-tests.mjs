@@ -373,6 +373,10 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     const base = `http://127.0.0.1:${PORT}/${cfg}`;
 
     const man = await (await fetch(`${base}/manifest.json`)).json();
+    assert.deepEqual(man.stremioAddonsConfig, {
+      issuer: 'https://stremio-addons.net',
+      signature: 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..QZ9F_xa5HfzjygNTzwxZiw.f5LS1uBkWJfkSiihOl01kv7QVO7FKK7hEsPhLAHIlW7agHzNVsGwC5sWqrqUgfZ1MvmjEbXq1lvsZdhrf-KFc799x9PfcFbn0N_e7A6_k7HHDpC8tzxcT8DvxwnJTEdu.Iav3ZLgPFQMhBS4Djl1Jig',
+    }, 'stremioAddonsConfig must be returned unchanged');
     assert.equal(man.behaviorHints.configurationRequired, false);
     assert.deepEqual(man.types, ['movie', 'tv']);
     assert.equal(man.catalogs.length, 4);
