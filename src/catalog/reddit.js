@@ -239,10 +239,13 @@ async function fetchPostsRss(sub) {
   }
 }
 
-function decodeXmlEntities(s) {
+export function decodeXmlEntities(s) {
   return String(s ?? '')
-    .replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&#32;', ' ');
+    // Decode the escape introducer last. Otherwise `&amp;lt;` becomes `&lt;`
+    // and is immediately decoded a second time into `<`.
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&#32;', ' ')
+    .replaceAll('&amp;', '&');
 }
 
 function isPasteSite(url) {

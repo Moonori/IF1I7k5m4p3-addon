@@ -33,7 +33,7 @@ const { parseM3U, parseXMLTV } = await import('../src/sources/m3u.js');
 const { encodeConfig, parseConfig } = await import('../src/config.js');
 const { parseScoreboard } = await import('../src/espn.js');
 const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/catalog/cloudvault.js');
-const { extractPortals } = await import('../src/catalog/reddit.js');
+const { extractPortals, decodeXmlEntities } = await import('../src/catalog/reddit.js');
 const { buildStream } = await import('../src/format.js');
 const portals = await import('../src/portals.js');
 const { encryptState, decryptState } = await import('../src/harvester.js');
@@ -122,6 +122,13 @@ await test('Reddit portal extraction (query, path, labelled, combo)', () => {
   assert.ok(found.some((p) => p.username === 'alpha' && p.password === 'secret1'));
   assert.ok(found.some((p) => p.username === 'beta' && p.password === 'secret2'));
   assert.ok(found.some((p) => p.username === 'gamma' && p.password === 'secret3'));
+});
+await test('Reddit XML entities decode exactly once', () => {
+  assert.equal(decodeXmlEntities('&lt;p&gt;A &amp; B&lt;/p&gt;'), '<p>A & B</p>');
+  assert.equal(decodeXmlEntities('?username=user&amp;password=pass'), '?username=user&password=pass');
+  assert.equal(decodeXmlEntities('&amp;lt;tag&amp;gt;'), '&lt;tag&gt;');
+  assert.equal(decodeXmlEntities('&amp;quot;'), '&quot;');
+  assert.equal(decodeXmlEntities('&amp;amp;'), '&amp;');
 });
 
 // ── unit: M3U / XMLTV ──
