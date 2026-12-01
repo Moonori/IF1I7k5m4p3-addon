@@ -488,6 +488,14 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
   try {
     const base = `http://127.0.0.1:${AUTO_PORT}`;
     const status = await waitForStatus(base, (s) => s.hits > 0, 30000);
+
+    // Dynamic pages must tell Cloudflare not to cache them (stale counters bug).
+    const rawStatus = await fetch(`${base}/status`);
+    assert.match(rawStatus.headers.get('cache-control') || '', /no-store/,
+      '/status must be served with Cache-Control: no-store');
+    const cfgPage = await (await fetch(`${base}/configure`)).text();
+    assert.match(cfgPage, /id="statFound"/, 'configure page shows the live stream counters');
+    assert.match(cfgPage, /torbox\.app\/subscription\?referral=/, 'stream counters link to the TorBox referral');
     assert.ok(status.aliveHits >= 1, `no alive hits; status: ${JSON.stringify(status)}`);
 
     const cat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();

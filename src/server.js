@@ -18,7 +18,10 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
+
+// Referral link used by the promo card and by the live stream counters.
+const TORBOX_REFERRAL = 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -28,6 +31,28 @@ const TYPES = ['movie', 'tv'];
 
 const app = new Hono();
 app.use('/*', cors());
+
+// Dynamic pages must never be cached at the edge. Cloudflare was serving
+// /status and /configure for up to 4 hours (cf-cache-status: HIT), which froze
+// the harvest counters and the "ageSeconds" value between reloads.
+app.use('*', async (c, next) => {
+  await next();
+  const path = new URL(c.req.url).pathname;
+  const dynamic =
+    path === '/' ||
+    path === '/status' ||
+    path === '/debug' ||
+    path === '/configure' ||
+    path.endsWith('/configure') ||
+    path.startsWith('/admin/') ||
+    path.endsWith('/manifest.json');
+  if (!dynamic) return;
+  c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  c.header('CDN-Cache-Control', 'no-store');
+  c.header('Cloudflare-CDN-Cache-Control', 'no-store');
+  c.header('Pragma', 'no-cache');
+  c.header('Expires', '0');
+});
 
 // ── request trace (shown at /debug) ──────────────────────────────────────
 // Keeps the last few requests so we can see exactly what a client
@@ -102,11 +127,15 @@ app.get('/admin/refresh', (c) => {
   if (c.req.query('token') !== ADMIN_TOKEN) return c.json({ error: 'unauthorized' }, 401);
   startHarvest({ force: true }).catch((e) => console.error(`[harvest] ${e.message}`));
   const status = getStatus();
+  // Behind the BeamUp/Cloudflare proxy the request URL host is the internal
+  // container address, so build the public URL from the Host header instead.
+  const host = c.req.header('host') || new URL(c.req.url).host;
+  const proto = c.req.header('x-forwarded-proto') || 'http';
   return c.json({
     ok: true,
     message: 'Harvest started. Poll /status until running=false.',
     running: status.running,
-    statusUrl: `${new URL(c.req.url).origin}/status`,
+    statusUrl: `${proto}://${host}/status`,
   });
 });
 
@@ -709,6 +738,22 @@ function configurePage(prefill = null) {
   }
   .stat-accent { color: var(--md-sys-color-primary); }
   .stat-ok { color: #4ade80; }
+  a.stat-item {
+    text-decoration: none;
+    color: inherit;
+    cursor: pointer;
+  }
+  a.stat-item:hover {
+    border-color: var(--md-sys-color-primary);
+  }
+  a.stat-item:hover .stat-value {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  a.stat-item:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
 </style></head><body>
 <h1>F1 <span>Live</span></h1>
 <p class="lead">Stream Formula 1 in Stremio, Nuvio and AIOStreams</p>
@@ -724,7 +769,7 @@ function configurePage(prefill = null) {
       <p>Use my referral link to get <strong>3 months free</strong> on TorBox — instant high-quality streams, zero buffering, reliable debrid.</p>
     </div>
   </div>
-  <a class="btn btn-secondary" href="https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd" target="_blank" rel="noopener">Purchase TorBox</a>
+  <a class="btn btn-secondary" href="${TORBOX_REFERRAL}" target="_blank" rel="noopener">Purchase TorBox</a>
 </div>
 
 <div class="divider" style="margin: 16px 0;"></div>
@@ -753,16 +798,16 @@ function configurePage(prefill = null) {
   <div class="stats-grid">
     <div class="stat-item">
       <span class="stat-label">Next refresh</span>
-      <span class="stat-value">${nextRefreshMins} min<br><span class="unit-sm">(Interval: ${refreshIntervalMins} min)</span></span>
+      <span class="stat-value" id="statNext">${nextRefreshMins} min<br><span class="unit-sm">(Interval: ${refreshIntervalMins} min)</span></span>
     </div>
-    <div class="stat-item">
+    <a class="stat-item stat-link" href="${TORBOX_REFERRAL}" target="_blank" rel="noopener" title="Open the TorBox referral">
       <span class="stat-label">Streams found</span>
-      <span class="stat-value stat-accent">${hits}</span>
-    </div>
-    <div class="stat-item">
+      <span class="stat-value stat-accent" id="statFound">${hits}</span>
+    </a>
+    <a class="stat-item stat-link" href="${TORBOX_REFERRAL}" target="_blank" rel="noopener" title="Open the TorBox referral">
       <span class="stat-label">Streams alive</span>
-      <span class="stat-value stat-ok">${aliveHits}</span>
-    </div>
+      <span class="stat-value stat-ok" id="statAlive">${aliveHits}</span>
+    </a>
   </div>
 </div>
 
@@ -836,6 +881,29 @@ function build(){
     '</div>' +
     '<button class="btn btn-outline" id="copyBtn" data-url="' + addonUrl + '" onclick="copyManifestUrl()">Copy manifest URL</button>';
 }
+
+// The counters used to be frozen because Cloudflare cached the HTML for four
+// hours. Fetch them again with a cache-busting URL so the card is always live.
+async function refreshStats(){
+  try {
+    const res = await fetch('/status?_=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) return;
+    const s = await res.json();
+    const found = document.getElementById('statFound');
+    const alive = document.getElementById('statAlive');
+    const next = document.getElementById('statNext');
+    if (found) found.textContent = s.hits ?? 0;
+    if (alive) alive.textContent = s.aliveHits ?? 0;
+    const mins = (s.config && s.config.refreshMinutes) ? s.config.refreshMinutes : 5;
+    const refreshMs = mins * 60000;
+    const left = s.updatedAt ? Math.max(0, Math.round((s.updatedAt + refreshMs - Date.now()) / 60000)) : 0;
+    if (next) next.innerHTML = left + ' min<br><span class="unit-sm">(Interval: ' + mins + ' min)</span>';
+  } catch (e) {
+    // Keep the server-rendered values if the request fails.
+  }
+}
+refreshStats();
+setInterval(refreshStats, 30000);
 </script></body></html>`;
 }
 
