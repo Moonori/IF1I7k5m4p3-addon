@@ -154,7 +154,7 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
 }
 
 /**
- * Non-playable "status" row shown at the end of every stream list.
+ * Non-playable "status" row shown at the top of every stream list.
  *
  * `externalUrl` tells Stremio to open the link in a browser instead of trying to
  * play it. The description carries the live harvest counters and how long until
@@ -172,13 +172,13 @@ export function buildStatusStream(status) {
     : null;
 
   let refreshText;
-  if (status?.running) refreshText = 'refreshing now';
-  else if (leftMinutes === null) refreshText = 'next refresh pending';
-  else refreshText = `next refresh in ${leftMinutes} min`;
+  if (status?.running) refreshText = 'Next refresh in progress';
+  else if (leftMinutes === null) refreshText = 'Next refresh pending';
+  else refreshText = `Next refresh in ${leftMinutes} ${leftMinutes === 1 ? 'min' : 'mins'}`;
 
   return {
-    name: '📊 Stream status',
-    description: `Streams found ${hits} · alive ${alive} · ${refreshText} — tap to open TorBox`,
+    name: '📊 Stream Stats',
+    description: `Streams found ${hits} · Alive ${alive} · ${refreshText} — Tap for a TorBox Referral`,
     externalUrl: TORBOX_REFERRAL,
   };
 }

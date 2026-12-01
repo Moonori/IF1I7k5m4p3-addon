@@ -19,7 +19,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.3';
+const VERSION = '0.5.4';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`

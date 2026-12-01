@@ -404,11 +404,28 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
 
     const str = await (await fetch(`${base}/stream/movie/${raceMeta.id}.json`)).json();
     assert.ok(str.streams.length >= 1, `expected streams, got ${str.streams.length}; logs: ${logs()}`);
-    assert.equal(str.streams[0].behaviorHints, undefined, 'stream hints should be reverted');
-    assert.equal(str.streams[0].title, undefined, 'title must not be sent: Stremio aliases it to description');
-    assert.ok(str.streams[0].description, 'description should carry the detail line');
-    assert.ok(!str.streams[0].description.includes('via '), 'source host should not be shown');
-    assert.ok(!str.streams[0].description.includes('sources'), 'collapsed duplicate count should not be shown');
+
+    // The first row is the non-playable status/referral stream.
+    const info = str.streams[0];
+    assert.equal(info.name, '📊 Stream Stats');
+    assert.equal(info.url, undefined, 'status stream must not carry a playable url');
+    assert.equal(info.title, undefined, 'status stream must not send title');
+    assert.equal(info.behaviorHints, undefined, 'status stream must not send hints');
+    assert.equal(info.externalUrl, 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd',
+      'status stream should open the TorBox referral in a browser');
+    assert.match(info.description, /^Streams found \d+ · Alive \d+ · Next refresh in /,
+      'status stream shows the live counters and next refresh');
+    assert.match(info.description, / — Tap for a TorBox Referral$/,
+      'status stream invites the TorBox referral tap');
+
+    // Real feeds follow the status row.
+    const real = str.streams[1];
+    assert.ok(real, 'expected a real feed after the status row');
+    assert.equal(real.behaviorHints, undefined, 'stream hints should be reverted');
+    assert.equal(real.title, undefined, 'title must not be sent: Stremio aliases it to description');
+    assert.ok(real.description, 'description should carry the detail line');
+    assert.ok(!real.description.includes('via '), 'source host should not be shown');
+    assert.ok(!real.description.includes('sources'), 'collapsed duplicate count should not be shown');
     const names = str.streams.map((s) => s.name).join(' | ');
     assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
     assert.ok(!names.includes('beIN SPORTS 2 AR'), 'arabic feed should be filtered in englishOnly mode');
@@ -416,18 +433,6 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
 
     const tvStr = await (await fetch(`${base}/stream/tv/${raceMeta.id}.json`)).json();
     assert.equal(tvStr.streams.length, str.streams.length, 'tv and movie streams should match');
-
-    // The last row is the non-playable status/referral stream.
-    const info = str.streams[str.streams.length - 1];
-    assert.equal(info.name, '📊 Stream status');
-    assert.equal(info.url, undefined, 'status stream must not carry a playable url');
-    assert.equal(info.title, undefined, 'status stream must not send title');
-    assert.equal(info.behaviorHints, undefined, 'status stream must not send hints');
-    assert.equal(info.externalUrl, 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd',
-      'status stream should open the TorBox referral in a browser');
-    assert.match(info.description, /Streams found \d+/, 'status stream shows streams found');
-    assert.match(info.description, /alive \d+/, 'status stream shows streams alive');
-    assert.match(info.description, /next refresh/, 'status stream shows the next refresh time');
 
     const srch = await (await fetch(`${base}/catalog/movie/f1.json?search=abu%20dhabi`)).json();
     assert.ok(srch.metas.every((m) => m.name.toLowerCase().includes('abu dhabi')));
@@ -517,7 +522,8 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     const str = await (await fetch(`${base}/stream/tv/${race.id}.json`)).json();
     assert.ok(str.streams.length >= 1, `expected auto streams; logs: ${logs()}`);
     assert.ok(!str.streams.some((s) => s.url === 'about:blank'), 'info stream must not use about:blank');
-    const statusStream = str.streams[str.streams.length - 1];
+    const statusStream = str.streams[0];
+    assert.equal(statusStream.name, '📊 Stream Stats');
     assert.ok(statusStream.externalUrl?.includes('torbox.app/subscription?referral='),
       'status stream should link to the TorBox referral');
     const names = str.streams.map((s) => s.name).join(' | ');
@@ -525,7 +531,7 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     assert.ok(!names.includes('beIN SPORTS 2'), 'Arabic feed should be filtered');
     assert.ok(!names.includes('CNN'), 'non-F1 feed should be filtered');
     // The real streams point straight at the portal.
-    const firstReal = str.streams.find((s) => s.url.startsWith('http://127.0.0.1:'));
+    const firstReal = str.streams.find((s) => s.url && s.url.startsWith('http://127.0.0.1:'));
     assert.ok(firstReal, 'no direct stream URL found');
     assert.ok(firstReal.url.includes('/live/u/p/'), `unexpected stream URL: ${firstReal.url}`);
 

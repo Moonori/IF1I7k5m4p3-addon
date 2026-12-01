@@ -37,13 +37,13 @@ function epgCached(key, loader) {
 /**
  * Turn a session into streams.
  *
- * The real feeds are followed by one non-playable status row (see
- * `buildStatusStream`). Stremio opens its `externalUrl` in a browser, so it acts
- * as a clickable TorBox referral that also reports the live harvest counters.
+ * The list starts with one non-playable status row (see `buildStatusStream`).
+ * Stremio opens its `externalUrl` in a browser, so it acts as a clickable
+ * TorBox referral that also reports the live harvest counters.
  */
 export async function findSessionStreams(cfg, session, options = {}) {
   const streams = await findRealSessionStreams(cfg, session, options);
-  return [...streams, buildStatusStream(getStatus())];
+  return [buildStatusStream(getStatus()), ...streams];
 }
 
 /**
