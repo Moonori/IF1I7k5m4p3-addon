@@ -7,6 +7,11 @@
 
 import { tagsOf } from './matching.js';
 
+// TorBox referral link. Used by the configure page promo/counters and by the
+// non-playable status stream that opens it in a browser.
+export const TORBOX_REFERRAL =
+  'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd';
+
 const LANG_NAMES = {
   EN: 'English', ENG: 'English',
   AR: 'Arabic', SA: 'Arabic', AE: 'Arabic', EG: 'Arabic', MA: 'Arabic',
@@ -145,5 +150,35 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
     name,
     description: bits.join(' · '),
     url,
+  };
+}
+
+/**
+ * Non-playable "status" row shown at the end of every stream list.
+ *
+ * `externalUrl` tells Stremio to open the link in a browser instead of trying to
+ * play it. The description carries the live harvest counters and how long until
+ * the next scheduled refresh. Deliberately no `title` and no `behaviorHints`:
+ * Stremio aliases `title` to `description` and drops the whole list if both are
+ * present, and hints are unnecessary here.
+ */
+export function buildStatusStream(status) {
+  const hits = Number(status?.hits ?? 0) || 0;
+  const alive = Number(status?.aliveHits ?? 0) || 0;
+  const refreshMinutes = Number(status?.config?.refreshMinutes ?? 5) || 5;
+  const updatedAt = Number(status?.updatedAt ?? 0);
+  const leftMinutes = updatedAt
+    ? Math.max(0, Math.round((updatedAt + refreshMinutes * 60000 - Date.now()) / 60000))
+    : null;
+
+  let refreshText;
+  if (status?.running) refreshText = 'refreshing now';
+  else if (leftMinutes === null) refreshText = 'next refresh pending';
+  else refreshText = `next refresh in ${leftMinutes} min`;
+
+  return {
+    name: '📊 Stream status',
+    description: `Streams found ${hits} · alive ${alive} · ${refreshText} — tap to open TorBox`,
+    externalUrl: TORBOX_REFERRAL,
   };
 }

@@ -10,6 +10,7 @@ import { parseConfig } from './config.js';
 import { sessionsInWindow, F1_LOGO } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
+import { TORBOX_REFERRAL } from './format.js';
 
 const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -18,10 +19,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.2';
-
-// Referral link used by the promo card and by the live stream counters.
-const TORBOX_REFERRAL = 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd';
+const VERSION = '0.5.3';
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -34,19 +32,10 @@ app.use('/*', cors());
 
 // Dynamic pages must never be cached at the edge. Cloudflare was serving
 // /status and /configure for up to 4 hours (cf-cache-status: HIT), which froze
-// the harvest counters and the "ageSeconds" value between reloads.
+// the harvest counters and could also freeze stream lists. The addon serves
+// only live JSON/HTML, so nothing is cacheable.
 app.use('*', async (c, next) => {
   await next();
-  const path = new URL(c.req.url).pathname;
-  const dynamic =
-    path === '/' ||
-    path === '/status' ||
-    path === '/debug' ||
-    path === '/configure' ||
-    path.endsWith('/configure') ||
-    path.startsWith('/admin/') ||
-    path.endsWith('/manifest.json');
-  if (!dynamic) return;
   c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   c.header('CDN-Cache-Control', 'no-store');
   c.header('Cloudflare-CDN-Cache-Control', 'no-store');

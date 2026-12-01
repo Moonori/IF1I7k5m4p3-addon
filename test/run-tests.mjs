@@ -417,6 +417,18 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     const tvStr = await (await fetch(`${base}/stream/tv/${raceMeta.id}.json`)).json();
     assert.equal(tvStr.streams.length, str.streams.length, 'tv and movie streams should match');
 
+    // The last row is the non-playable status/referral stream.
+    const info = str.streams[str.streams.length - 1];
+    assert.equal(info.name, '📊 Stream status');
+    assert.equal(info.url, undefined, 'status stream must not carry a playable url');
+    assert.equal(info.title, undefined, 'status stream must not send title');
+    assert.equal(info.behaviorHints, undefined, 'status stream must not send hints');
+    assert.equal(info.externalUrl, 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd',
+      'status stream should open the TorBox referral in a browser');
+    assert.match(info.description, /Streams found \d+/, 'status stream shows streams found');
+    assert.match(info.description, /alive \d+/, 'status stream shows streams alive');
+    assert.match(info.description, /next refresh/, 'status stream shows the next refresh time');
+
     const srch = await (await fetch(`${base}/catalog/movie/f1.json?search=abu%20dhabi`)).json();
     assert.ok(srch.metas.every((m) => m.name.toLowerCase().includes('abu dhabi')));
   } finally {
@@ -504,7 +516,10 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
 
     const str = await (await fetch(`${base}/stream/tv/${race.id}.json`)).json();
     assert.ok(str.streams.length >= 1, `expected auto streams; logs: ${logs()}`);
-    assert.ok(!str.streams.some((s) => s.url === 'about:blank'), 'info dummy stream should be removed');
+    assert.ok(!str.streams.some((s) => s.url === 'about:blank'), 'info stream must not use about:blank');
+    const statusStream = str.streams[str.streams.length - 1];
+    assert.ok(statusStream.externalUrl?.includes('torbox.app/subscription?referral='),
+      'status stream should link to the TorBox referral');
     const names = str.streams.map((s) => s.name).join(' | ');
     assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
     assert.ok(!names.includes('beIN SPORTS 2'), 'Arabic feed should be filtered');

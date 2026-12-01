@@ -5,13 +5,13 @@
 import { getChannels, programmesFor } from './sources/m3u.js';
 import { getLiveStreams, streamUrl, shortEpg } from './sources/xtream.js';
 import { shortEpg as portalShortEpg, normalizeUrl } from './portals.js';
-import { getHits, getAliveHits, ensureFresh, waitForHits } from './harvester.js';
+import { getHits, getAliveHits, ensureFresh, waitForHits, getStatus } from './harvester.js';
 import {
   matchesKeywords, epgScore, languageOf, isAlive, mapLimited, tagsOf,
   qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
-import { buildStream, displayName } from './format.js';
+import { buildStream, displayName, buildStatusStream } from './format.js';
 
 const PROBE_CONCURRENCY = 12;
 const EPG_CONCURRENCY = 6;
@@ -37,11 +37,23 @@ function epgCached(key, loader) {
 /**
  * Turn a session into streams.
  *
+ * The real feeds are followed by one non-playable status row (see
+ * `buildStatusStream`). Stremio opens its `externalUrl` in a browser, so it acts
+ * as a clickable TorBox referral that also reports the live harvest counters.
+ */
+export async function findSessionStreams(cfg, session, options = {}) {
+  const streams = await findRealSessionStreams(cfg, session, options);
+  return [...streams, buildStatusStream(getStatus())];
+}
+
+/**
+ * Turn a session into streams.
+ *
  * `fast` (the default) is what client requests use: everything is answered from
  * the harvest cache and already-parsed guide data, with no network calls, so
  * Stremio/AIOStreams get the list immediately instead of timing out.
  */
-export async function findSessionStreams(cfg, session, { fast = true } = {}) {
+async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
   const [auto, m3u, xt] = await Promise.all([
     autoCandidates(cfg, fast),
     m3uCandidates(cfg),
