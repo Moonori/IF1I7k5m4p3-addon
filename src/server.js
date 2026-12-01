@@ -20,36 +20,53 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.7';
+const VERSION = '0.5.8';
 
-// Public origin used in absolute URLs (manifest/meta images). BeamUp hands the
-// container only the short app slug as Host, so it cannot be derived reliably;
-// set PUBLIC_BASE_URL to override, otherwise the public BeamUp domain is used.
+// Absolute URLs (manifest icon, meta logo) need the public origin. It is
+// derived from the request on every host; PUBLIC_BASE_URL is only an optional
+// override for unusual proxies. No host-specific setup is required.
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 const FALLBACK_BASE_URL = 'https://f290f50675d2-f1live.baby-beamup.club';
 
-// High-resolution F1 wordmark (3840×2160, transparent) served by this addon, so
-// Stremio, Nuvio and AIOStreams all show the same crisp logo.
+// Two F1 wordmarks served by this addon:
+//  · padded (3840×2160) → small addon tile in Stremio/Nuvio/AIOStreams
+//  · wide (3840×960)    → meta header logo and configure-page favicon
 const F1_LOGO_PNG = readFileSync(new URL('../public/f1-logo.png', import.meta.url));
+const F1_LOGO_WIDE_PNG = readFileSync(new URL('../public/f1-logo-wide.png', import.meta.url));
 const LOGO_PATH = '/logo.png';
+const WIDE_LOGO_PATH = '/logo-wide.png';
 
 /**
- * Absolute origin for the current request. Prefers an explicit PUBLIC_BASE_URL,
- * then a full (dotted) forwarded Host, and finally the configured BeamUp domain.
+ * Absolute origin for the current request. Orders of preference:
+ *  1. PUBLIC_BASE_URL env override (optional).
+ *  2. x-forwarded-host / Host when it is a full hostname (Render, Railway,
+ *     Fly, Vercel, a custom domain, localhost …).
+ *  3. BeamUp's bare app slug, whose public domain adds .baby-beamup.club.
  */
 function publicBase(c) {
   if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
-  const forwarded = (c.req.header('x-forwarded-host') || c.req.header('host') || '')
-    .split(',')[0].trim();
+
+  const forwarded = (c.req.header('x-forwarded-host')
+    || c.req.header('x-original-host')
+    || c.req.header('host')
+    || '').split(',')[0].trim();
   const urlHost = new URL(c.req.url).host;
-  const host = forwarded.includes('.') ? forwarded : (urlHost.includes('.') ? urlHost : '');
-  if (!host) return FALLBACK_BASE_URL;
-  const proto = c.req.header('x-forwarded-proto') || new URL(c.req.url).protocol.replace(':', '');
-  return `${proto}://${host}`;
+  const host = forwarded || urlHost;
+  const protoHeader = (c.req.header('x-forwarded-proto') || '').split(',')[0].trim();
+  const proto = protoHeader || new URL(c.req.url).protocol.replace(':', '');
+
+  // BeamUp passes only "f290f50675d2-f1live" (12 hex chars + app name).
+  if (!host.includes('.') && /^[0-9a-f]{12}-[a-z0-9-]+$/i.test(host)) {
+    return `https://${host}.baby-beamup.club`;
+  }
+  if (host.includes('.') || host.startsWith('localhost') || host.startsWith('[')) {
+    return `${proto}://${host}`;
+  }
+  return FALLBACK_BASE_URL;
 }
 
-function logoUrl(base) {
-  return `${base}${LOGO_PATH}`;
+function logoUrl(base, path = LOGO_PATH) {
+  return `${base}${path}`;
 }
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
@@ -67,8 +84,10 @@ app.use('/*', cors());
 // only live JSON/HTML, so nothing is cacheable.
 app.use('*', async (c, next) => {
   await next();
-  // The logo is immutable content, so it keeps its own long-lived cache header.
-  if (new URL(c.req.url).pathname === LOGO_PATH) return;
+  // The logos are immutable content, so they keep their own long-lived cache
+  // headers instead of the global no-store.
+  const pathname = new URL(c.req.url).pathname;
+  if (pathname === LOGO_PATH || pathname === WIDE_LOGO_PATH) return;
   c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   c.header('CDN-Cache-Control', 'no-store');
   c.header('Cloudflare-CDN-Cache-Control', 'no-store');
@@ -136,12 +155,17 @@ app.get('/:config/configure', (c) => {
 });
 app.get('/manifest.json', (c) => c.json(manifest(publicBase(c))));
 
-// High-resolution F1 wordmark used as the addon logo (and meta logo). Served
-// from this addon so it cannot break from hotlink protection or a dead CDN.
-app.get(LOGO_PATH, (c) => c.body(F1_LOGO_PNG, 200, {
-  'Content-Type': 'image/png',
-  'Cache-Control': 'public, max-age=31536000, immutable',
-}));
+// F1 wordmarks served by this addon so they cannot break from hotlink
+// protection or a dead CDN. The padded 4K one is the addon tile icon; the wide
+// 4K one is the meta header logo and the configure-page favicon.
+function png(c, buffer) {
+  return c.body(buffer, 200, {
+    'Content-Type': 'image/png',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+  });
+}
+app.get(LOGO_PATH, (c) => png(c, F1_LOGO_PNG));
+app.get(WIDE_LOGO_PATH, (c) => png(c, F1_LOGO_WIDE_PNG));
 
 app.get('/status', async (c) => {
   if (c.req.query('refresh')) startHarvest({ force: true });
@@ -290,7 +314,7 @@ async function catalogHandler(c, cfg, type, extra = new URLSearchParams()) {
         .toLowerCase().includes(search));
   }
 
-  return c.json({ metas: list.map((s) => sessionMeta(s, type, false, logoUrl(publicBase(c)))) }, 200, {
+  return c.json({ metas: list.map((s) => sessionMeta(s, type, false, logoUrl(publicBase(c), WIDE_LOGO_PATH))) }, 200, {
     'cache-control': 'max-age=60',
   });
 }
@@ -299,7 +323,7 @@ async function metaHandler(c, cfg, type) {
   if (!cfg) return c.json({ meta: null }, 404);
   const s = await findSession(pathParam(c, 'id'));
   if (!s) return c.json({ meta: null }, 404);
-  return c.json({ meta: sessionMeta(s, type, true, logoUrl(publicBase(c))) }, 200, { 'cache-control': 'max-age=120' });
+  return c.json({ meta: sessionMeta(s, type, true, logoUrl(publicBase(c), WIDE_LOGO_PATH)) }, 200, { 'cache-control': 'max-age=120' });
 }
 
 async function streamHandler(c, cfg) {
@@ -412,7 +436,7 @@ function configurePage(prefill = null) {
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>F1 Live \u2014 Configure</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" type="image/png" href="/logo.png">
+<link rel="icon" type="image/png" href="/logo-wide.png">
 <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {

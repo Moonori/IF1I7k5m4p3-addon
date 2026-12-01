@@ -391,6 +391,10 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(logoBytes.readUInt32BE(16), 3840, 'logo keeps its 4K width');
     assert.equal(logoBytes.readUInt32BE(20), 2160, 'logo keeps its 4K height');
 
+    // The configure page uses the wide wordmark as its favicon.
+    const cfgPage = await (await fetch(`${base}/configure`)).text();
+    assert.match(cfgPage, /rel="icon"[^>]*href="\/logo-wide\.png"/, 'favicon should be the wide logo');
+
     const cat = await (await fetch(`${base}/catalog/movie/f1.json`)).json();
     assert.ok(cat.metas.length > 0, 'catalog should have sessions');
     const raceMeta = cat.metas.find((m) => m.name.includes('Abu Dhabi') && m.name.includes('Race'));
@@ -412,7 +416,14 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
 
     const movieMeta = await (await fetch(`${base}/meta/movie/${raceMeta.id}.json`)).json();
     assert.equal(movieMeta.meta.type, 'movie');
-    assert.ok(movieMeta.meta.logo.endsWith('/logo.png'), 'meta should use the HD logo too');
+    assert.ok(movieMeta.meta.logo.endsWith('/logo-wide.png'), 'meta should use the wide HD logo');
+    const wideRes = await fetch(movieMeta.meta.logo);
+    assert.equal(wideRes.status, 200);
+    assert.equal(wideRes.headers.get('content-type'), 'image/png');
+    assert.match(wideRes.headers.get('cache-control') || '', /immutable/);
+    const wideBytes = Buffer.from(await wideRes.arrayBuffer());
+    assert.equal(wideBytes.readUInt32BE(16), 3840, 'wide logo keeps its 4K width');
+    assert.equal(wideBytes.readUInt32BE(20), 960, 'wide logo keeps its 4K height');
     assert.ok(movieMeta.meta.videos === undefined);
 
     const str = await (await fetch(`${base}/stream/movie/${raceMeta.id}.json`)).json();
