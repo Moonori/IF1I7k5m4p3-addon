@@ -6,6 +6,7 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { readFileSync } from 'node:fs';
 import { parseConfig } from './config.js';
 import { sessionsInWindow, F1_LOGO } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
@@ -19,7 +20,23 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.4';
+const VERSION = '0.5.6';
+
+// High-resolution F1 wordmark (3840×2160, transparent) served by this addon, so
+// Stremio, Nuvio and AIOStreams all show the same crisp logo.
+const F1_LOGO_PNG = readFileSync(new URL('../public/f1-logo.png', import.meta.url));
+const LOGO_PATH = '/logo.png';
+
+/** Absolute origin for the current request (the proxy hides the real host). */
+function publicBase(c) {
+  const host = c.req.header('host') || new URL(c.req.url).host;
+  const proto = c.req.header('x-forwarded-proto') || 'http';
+  return `${proto}://${host}`;
+}
+
+function logoUrl(base) {
+  return `${base}${LOGO_PATH}`;
+}
 
 // The same sessions are exposed as `movie` items (shows up in Stremio's
 // Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
@@ -36,6 +53,8 @@ app.use('/*', cors());
 // only live JSON/HTML, so nothing is cacheable.
 app.use('*', async (c, next) => {
   await next();
+  // The logo is immutable content, so it keeps its own long-lived cache header.
+  if (new URL(c.req.url).pathname === LOGO_PATH) return;
   c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   c.header('CDN-Cache-Control', 'no-store');
   c.header('Cloudflare-CDN-Cache-Control', 'no-store');
@@ -65,14 +84,14 @@ app.use('/*', async (c, next) => {
   console.log(`[http] ${entry.method} ${path} ${entry.status} ${entry.ms}ms ua="${entry.ua}"`);
 });
 
-function manifest() {
+function manifest(base = '') {
   const search = [{ name: 'search', isRequired: false }];
   return {
     id: ADDON_ID,
     version: VERSION,
     name: 'F1 Live',
     description: 'Ready to enter the cockpit?',
-    logo: F1_LOGO,
+    logo: base ? logoUrl(base) : F1_LOGO,
     background: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/f1.png&w=1200&h=675',
     types: TYPES,
     resources: ['catalog', 'meta', 'stream'],
@@ -101,7 +120,14 @@ app.get('/:config/configure', (c) => {
   const cfg = parseConfig(c.req.param('config'));
   return c.html(configurePage(cfg));
 });
-app.get('/manifest.json', (c) => c.json(manifest()));
+app.get('/manifest.json', (c) => c.json(manifest(publicBase(c))));
+
+// High-resolution F1 wordmark used as the addon logo (and meta logo). Served
+// from this addon so it cannot break from hotlink protection or a dead CDN.
+app.get(LOGO_PATH, (c) => c.body(F1_LOGO_PNG, 200, {
+  'Content-Type': 'image/png',
+  'Cache-Control': 'public, max-age=31536000, immutable',
+}));
 
 app.get('/status', async (c) => {
   if (c.req.query('refresh')) startHarvest({ force: true });
@@ -198,7 +224,7 @@ app.get('/stream/:type/:id', (c) => {
 app.get('/:config/manifest.json', (c) => {
   const cfg = parseConfig(c.req.param('config'));
   if (!cfg) return c.json({ error: 'Invalid config — enable auto-discovery or add an M3U/Xtream source.' }, 400);
-  return c.json(manifest());
+  return c.json(manifest(publicBase(c)));
 });
 
 app.get('/:config/catalog/:type/:cat', (c) => {
@@ -251,7 +277,7 @@ async function catalogHandler(c, cfg, type, extra = new URLSearchParams()) {
         .toLowerCase().includes(search));
   }
 
-  return c.json({ metas: list.map((s) => sessionMeta(s, type)) }, 200, {
+  return c.json({ metas: list.map((s) => sessionMeta(s, type, false, logoUrl(publicBase(c)))) }, 200, {
     'cache-control': 'max-age=60',
   });
 }
@@ -260,7 +286,7 @@ async function metaHandler(c, cfg, type) {
   if (!cfg) return c.json({ meta: null }, 404);
   const s = await findSession(pathParam(c, 'id'));
   if (!s) return c.json({ meta: null }, 404);
-  return c.json({ meta: sessionMeta(s, type, true) }, 200, { 'cache-control': 'max-age=120' });
+  return c.json({ meta: sessionMeta(s, type, true, logoUrl(publicBase(c))) }, 200, { 'cache-control': 'max-age=120' });
 }
 
 async function streamHandler(c, cfg) {
@@ -304,7 +330,7 @@ async function findSession(id) {
   return list.find((s) => s.id === id) ?? null;
 }
 
-function sessionMeta(s, type = 'tv', full = false) {
+function sessionMeta(s, type = 'tv', full = false, logo = F1_LOGO) {
   const now = Date.now();
   const startIso = s.start.toISOString();
   const endIso = s.end.toISOString();
@@ -316,7 +342,7 @@ function sessionMeta(s, type = 'tv', full = false) {
     poster: s.leagueLogo || F1_LOGO,
     posterShape: type === 'tv' ? 'square' : 'poster',
     background: s.leagueLogo || F1_LOGO,
-    logo: F1_LOGO,
+    logo,
     description:
       `${s.raceName} · ${s.label}\n`
       + `${s.circuit}${s.country ? `, ${s.country}` : ''}\n`
@@ -373,7 +399,7 @@ function configurePage(prefill = null) {
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>F1 Live \u2014 Configure</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" type="image/png" href="https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/f1.png&w=200&h=200">
+<link rel="icon" type="image/png" href="/logo.png">
 <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {

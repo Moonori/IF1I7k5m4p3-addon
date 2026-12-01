@@ -379,6 +379,18 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1'));
     assert.ok(man.catalogs.some((x) => x.type === 'tv' && x.id === 'f1'));
 
+    // The addon logo is the high-resolution F1 wordmark served by this addon.
+    assert.match(man.logo, /^http:\/\/[^/]+\/logo\.png$/, `manifest logo should be self-hosted: ${man.logo}`);
+    const logoRes = await fetch(man.logo);
+    assert.equal(logoRes.status, 200);
+    assert.equal(logoRes.headers.get('content-type'), 'image/png');
+    assert.match(logoRes.headers.get('cache-control') || '', /immutable/, 'logo should be cacheable');
+    const logoBytes = Buffer.from(await logoRes.arrayBuffer());
+    assert.equal(logoBytes.subarray(1, 4).toString('ascii'), 'PNG', 'logo should be a real PNG');
+    assert.ok(logoBytes.length > 5000, `high-resolution logo expected, got ${logoBytes.length} bytes`);
+    assert.equal(logoBytes.readUInt32BE(16), 3840, 'logo keeps its 4K width');
+    assert.equal(logoBytes.readUInt32BE(20), 2160, 'logo keeps its 4K height');
+
     const cat = await (await fetch(`${base}/catalog/movie/f1.json`)).json();
     assert.ok(cat.metas.length > 0, 'catalog should have sessions');
     const raceMeta = cat.metas.find((m) => m.name.includes('Abu Dhabi') && m.name.includes('Race'));
@@ -400,6 +412,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
 
     const movieMeta = await (await fetch(`${base}/meta/movie/${raceMeta.id}.json`)).json();
     assert.equal(movieMeta.meta.type, 'movie');
+    assert.ok(movieMeta.meta.logo.endsWith('/logo.png'), 'meta should use the HD logo too');
     assert.ok(movieMeta.meta.videos === undefined);
 
     const str = await (await fetch(`${base}/stream/movie/${raceMeta.id}.json`)).json();
