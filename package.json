@@ -13,7 +13,6 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
-    "hono": "^4.13.23",
-    "localtunnel": "^2.0.2"
+    "hono": "^4.13.23"
   }
 }
