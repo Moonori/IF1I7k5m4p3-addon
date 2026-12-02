@@ -107,8 +107,10 @@ export function extractPortals(rawText, source = 'Reddit') {
   if (text.length < 10) return [];
   const normalized = normalizeUnicode(
     text
-      .replaceAll('&amp;', '&')
+      // As in decodeXmlEntities(), decode `&amp;` last to avoid unescaping
+      // newly exposed entities such as `&amp;quot;` a second time.
       .replaceAll('&quot;', '"')
+      .replaceAll('&amp;', '&')
       .replace(/<(?:p|br|div|li|h\d)[^>]*>/gi, '\n')
       .replace(/<[^>]+>/g, ' '),
   );

@@ -123,6 +123,12 @@ await test('Reddit portal extraction (query, path, labelled, combo)', () => {
   assert.ok(found.some((p) => p.username === 'beta' && p.password === 'secret2'));
   assert.ok(found.some((p) => p.username === 'gamma' && p.password === 'secret3'));
 });
+await test('Reddit portal extraction decodes &amp; last', () => {
+  const found = extractPortals('http://p5.example:8080/live/epsilon/secret&amp;quot;/12.ts', 'test');
+  const portal = found.find((p) => p.username === 'epsilon');
+  assert.ok(portal, 'expected the stream-path portal to be extracted');
+  assert.equal(portal.password, 'secret', 'double-encoded quotes must not be decoded twice');
+});
 await test('Reddit XML entities decode exactly once', () => {
   assert.equal(decodeXmlEntities('&lt;p&gt;A &amp; B&lt;/p&gt;'), '<p>A & B</p>');
   assert.equal(decodeXmlEntities('?username=user&amp;password=pass'), '?username=user&password=pass');
