@@ -65,10 +65,10 @@ beamup deploy
 
 **Example output:**
 ```
-Deploying to 9b7c457c25d2-IF1I7k5m4p3-addon.baby-beamup.club
+Deploying to f290f50675d2-f1live.baby-beamup.club
 =====> Application deployed:
-To a.baby-beamup.club:9b7c457c25d2/IF1I7k5m4p3-addon
-Project URL: https://9b7c457c25d2-IF1I7k5m4p3-addon.baby-beamup.club
+To a.baby-beamup.club:f290f50675d2/f1live
+Project URL: https://f290f50675d2-f1live.baby-beamup.club
 ```
 
 ---
@@ -82,13 +82,20 @@ BeamUp uses Dokku-style config via SSH. After first deploy:
 openssl rand -hex 32
 # Example output: a1b2c3d4e5f6...
 
-# Set secrets on the server
-ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=a1b2c3d4e5f6... F1_AUTO_START=1 F1_REFRESH_MS=1800000
+# Set secrets on the server — one variable per call
+ssh dokku@a.baby-beamup.club config:set <slug>/<project> F1_SECRET=a1b2c3d4e5f6...
+ssh dokku@a.baby-beamup.club config:set <slug>/<project> F1_AUTO_START=1
+ssh dokku@a.baby-beamup.club config:set <slug>/<project> F1_REFRESH_MS=1800000
 ```
 
+The BeamUp SSH wrapper forwards only the first `KEY=value` argument of a
+`config:set` call, so extra pairs on the same line are silently ignored. Run one
+command per variable and confirm it landed with
+`ssh dokku@a.baby-beamup.club config:get <slug>/<project> <NAME>`.
+
 **Replace:**
-- `<slug>` — the random prefix from deploy output (e.g. `9b7c457c25d2`)
-- `<project>` — your project name (e.g. `IF1I7k5m4p3-addon`)
+- `<slug>` — the random prefix from the `beamup` git remote (e.g. `f290f50675d2`)
+- `<project>` — the project name from the same remote (e.g. `f1live`)
 
 **Required vars:**
 | Variable | Value |
@@ -96,16 +103,40 @@ ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=a1b2c3d4e5f6
 | `F1_SECRET` | 32+ hex chars (encrypts harvest cache) |
 | `F1_AUTO_START` | `1` (run harvest on startup) |
 | `F1_REFRESH_MS` | `1800000` (30 min, optional) |
+| `F1_ANALYTICS_TOKEN` | Random read-only token for `/analytics` (optional) |
+| `TURSO_DATABASE_URL` | `libsql://…turso.io` (optional; local file fallback) |
+| `TURSO_AUTH_TOKEN` | Turso database token (optional) |
 
 **Do NOT set:** `PUBLIC_URL`, `PROXY_SECRET`, `ALLOW_PRIVATE_STREAMS`
+
+The container filesystem is ephemeral, so analytics kept in the local
+`data/analytics.db` fallback disappears on redeploy. Set the Turso pair in
+production if the numbers should survive a restart.
+
+Turso's free plan is enough for this addon (100 databases, 5 GB storage,
+500M row reads and 10M row writes per month, no card). Create the database at
+<https://app.turso.tech>, copy its `libsql://` URL, create a database token, and
+set both variables with `config:set` before restarting. The tables are created
+on the first recorded visit.
+
+Remote analytics uses the HTTP-only libSQL client, so BeamUp does not need a
+native SQLite binding. If `TURSO_DATABASE_URL` is unset, the dashboard falls back
+to the local file and shows `libSQL (local file)` in the ledger.
 
 ---
 
 ## Step 5: Restart to Pick Up Env Vars
 
+`config:set` is applied without a restart. Trigger one with a redeploy:
+
 ```bash
-ssh dokku@deployer.beamup.dev ps:restart <slug>/<project>
+git push beamup main:main -f
 ```
+
+or use the restart button for the project in the BeamUp panel. The
+`dokku@a.baby-beamup.club` SSH endpoint does not accept `ps:restart`; it only
+allows `git-receive-pack`, `config:set`, `config:get`, `logs`, and
+`delete-addon`.
 
 ---
 
@@ -137,10 +168,10 @@ Open your project URL:
 | Task | Command |
 |------|---------|
 | **Update code** | `git push origin main && beamup deploy` |
-| **View logs** | `beamup logs` or `ssh dokku@deployer.beamup.dev logs <slug>/<project>` |
+| **View logs** | `beamup logs` or `ssh dokku@a.baby-beamup.club logs <slug>/<project>` |
 | **Check status** | `beamup status` or visit `/status` endpoint |
-| **Set new secret** | `ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=new...` then restart |
-| **Restart app** | `ssh dokku@deployer.beamup.dev ps:restart <slug>/<project>` |
+| **Set new secret** | `ssh dokku@a.baby-beamup.club config:set <slug>/<project> F1_SECRET=new...` (one variable per call), then redeploy or restart in the panel |
+| **Restart app** | `git push beamup main:main -f` or the BeamUp panel |
 
 ---
 
@@ -161,7 +192,7 @@ Open your project URL:
 | Symptom | Fix |
 |---------|-----|
 | `beamup` not found | `npm install -g beamup-cli` |
-| "Host key verification failed" | `ssh-keyscan deployer.beamup.dev >> ~/.ssh/known_hosts` |
+| "Host key verification failed" | `ssh-keyscan a.baby-beamup.club >> ~/.ssh/known_hosts` |
 | Deploy hangs on `npm install` | Check `package-lock.json` is committed. Run `npm install` locally first. |
 | App crashes on start | `beamup logs` → check for missing `F1_SECRET` or port binding (must use `process.env.PORT`) |
 | `/status` shows `running: false` | Harvest crashed. Check logs. Set `F1_AUTO_START=1` and restart. |
@@ -175,8 +206,9 @@ Open your project URL:
 - [ ] `npm install -g beamup-cli`
 - [ ] `beamup` → host: `a.baby-beamup.club`, user: `Moonori`
 - [ ] `beamup deploy` → note the `<slug>-<project>.baby-beamup.club` URL
-- [ ] `ssh dokku@deployer.beamup.dev config:set <slug>/<project> F1_SECRET=... F1_AUTO_START=1`
-- [ ] `ssh dokku@deployer.beamup.dev ps:restart <slug>/<project>`
+- [ ] `ssh dokku@a.baby-beamup.club config:set <slug>/<project> F1_SECRET=...`
+- [ ] `ssh dokku@a.baby-beamup.club config:set <slug>/<project> F1_AUTO_START=1`
+- [ ] Redeploy (`git push beamup main:main -f`) or restart in the BeamUp panel
 - [ ] Verify `/manifest.json`, `/configure`, `/status`
 - [ ] Install in Stremio/AIOStreams via generated links
 

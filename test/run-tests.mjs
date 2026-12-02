@@ -39,6 +39,10 @@ const {
 const { buildStream } = await import('../src/format.js');
 const portals = await import('../src/portals.js');
 const { encryptState, decryptState } = await import('../src/harvester.js');
+const { redactPath } = await import('../src/redact.js');
+const {
+  visitorHash, summarise, buildSeries, changePct, utcDay, shiftDay,
+} = await import('../src/analytics.js');
 
 await test('keyword match: word-boundary for short keywords', () => {
   assert.ok(matchesKeywords('Sky Sports F1 HD'));
@@ -96,6 +100,78 @@ await test('epgScore: wrong programme scores 0', () => {
 await test('epgScore: outside window scores 0', () => {
   const p = { title: 'Qatar Grand Prix Race', desc: '', start: new Date('2026-12-05T13:00:00Z'), stop: new Date('2026-12-05T15:00:00Z') };
   assert.equal(epgScore(p, SESSION), 0);
+});
+
+// ── unit: analytics + redaction ──
+await test('redactPath: hides the config segment and credentials', () => {
+  const cfg = Buffer.from(JSON.stringify({
+    xtreamUser: 'leak-user', xtreamPass: 'leak-pass', xtreamUrl: 'http://portal.example:8080',
+  }), 'utf8').toString('base64url');
+  assert.equal(
+    redactPath(`/${cfg}/manifest.json`),
+    '/<config:redacted>/manifest.json',
+  );
+  assert.equal(redactPath('/catalog/movie/f1.json'), '/catalog/movie/f1.json');
+  assert.equal(redactPath('/manifest.json'), '/manifest.json');
+  assert.equal(
+    redactPath('/analytics.json?token=secret-value&days=30'),
+    '/analytics.json?token=<redacted>&days=30',
+  );
+  assert.equal(
+    redactPath('/admin/refresh?token=abc'),
+    '/admin/refresh?token=<redacted>',
+  );
+});
+await test('visitor hashes are day-scoped and stable within a day', () => {
+  const a = visitorHash('2026-12-02', '203.0.113.7', 'test-salt');
+  assert.equal(a, visitorHash('2026-12-02', '203.0.113.7', 'test-salt'));
+  assert.notEqual(a, visitorHash('2026-12-03', '203.0.113.7', 'test-salt'));
+  assert.notEqual(a, visitorHash('2026-12-02', '203.0.113.8', 'test-salt'));
+  assert.equal(a.length, 43);
+  assert.ok(!a.includes('203'));
+});
+await test('summarise: rolling window, previous window, peak, stream split', () => {
+  const rows = [
+    { day: '2026-12-02', uniques: 3 },
+    { day: '2026-12-01', uniques: 2 },
+    { day: '2026-11-03', uniques: 1 },
+    { day: '2026-11-02', uniques: 4 },
+    { day: '2026-10-01', uniques: 99 },
+  ];
+  const streamRows = [
+    { day: '2026-12-02', uniques: 2, requests: 3, empty: 1 },
+    { day: '2026-12-01', uniques: 1, requests: 2, empty: 0 },
+    { day: '2026-11-02', uniques: 3, requests: 4, empty: 0 },
+  ];
+  const s = summarise(rows, { days: 30, today: '2026-12-02' }, streamRows);
+  assert.equal(s.active.visitorDays, 6, 'three days inside the trailing 30-day window');
+  assert.equal(s.active.previous, 4, 'the previous 30-day window');
+  assert.equal(s.active.changePct, 50);
+  assert.equal(s.active.peak.uniques, 3);
+  assert.equal(s.active.peak.date, '2026-12-02');
+  assert.equal(s.stream.visitorDays, 3);
+  assert.equal(s.stream.previous, 3);
+  assert.equal(s.stream.changePct, 0);
+  assert.equal(s.stream.requests, 5);
+  assert.equal(s.stream.empty, 1);
+  assert.equal(s.stream.emptyPct, 20);
+  assert.equal(s.today.uniques, 3);
+  assert.equal(s.today.streamUniques, 2);
+  assert.equal(s.yesterday.uniques, 2);
+  assert.equal(s.yesterday.streamUniques, 1);
+  assert.equal(s.series.length, 30);
+  assert.equal(s.series[0].date, '2026-11-03');
+  assert.equal(s.series[1].uniques, 0, 'idle days stay in the series as zero');
+  assert.equal(s.series[1].streamUniques, 0);
+  assert.equal(s.series.at(-1).date, '2026-12-02');
+  assert.equal(s.series.at(-1).streamUniques, 2);
+});
+await test('analytics helpers: day math and empty comparisons', () => {
+  assert.equal(shiftDay('2026-03-01', -1), '2026-02-28');
+  assert.equal(utcDay(Date.parse('2026-12-02T23:59:00Z')), '2026-12-02');
+  assert.equal(buildSeries([], '2026-12-01', '2026-12-02').length, 2);
+  assert.equal(changePct(5, 0), null);
+  assert.equal(changePct(0, 4), -100);
 });
 
 // ── unit: catalog parsing ──
@@ -402,7 +478,9 @@ function tsBytes() {
 
 function spawnServer(env) {
   const child = spawn(process.execPath, ['src/server.js'], {
-    env: { ...process.env, ...env },
+    // Analytics is off unless a test opts in, so unrelated fixtures never
+    // write a local analytics database.
+    env: { ...process.env, F1_ANALYTICS: '0', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -425,6 +503,8 @@ async function waitForStatus(base, predicate, timeoutMs = 30000) {
 
 // ── end-to-end: BYO M3U ──
 await test('end-to-end: manifest → catalog → meta → stream (M3U)', async () => {
+  const analyticsFile = path.join(TMP, 'analytics-fixture.db');
+  try { fs.unlinkSync(analyticsFile); } catch { /* first run */ }
   const fixtureM3U = [
     '#EXTM3U',
     '#EXTINF:-1 tvg-id="skyf1" group-title="Sports",EN: Sky Sports F1 HD',
@@ -453,6 +533,10 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
   const { child, logs } = spawnServer({
     PORT: String(PORT),
     F1_AUTO_START: '0',
+    F1_ANALYTICS: '1',
+    F1_ANALYTICS_TOKEN: 'fixture-analytics-token',
+    F1_ANALYTICS_DB: analyticsFile,
+    F1_ANALYTICS_SECRET: 'fixture-analytics-secret',
   });
   try {
     await wait(900);
@@ -556,6 +640,26 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
 
     const tvStr = await (await fetch(`${base}/stream/tv/${raceMeta.id}.json`)).json();
     assert.equal(tvStr.streams.length, str.streams.length, 'tv and movie streams should match');
+
+    // A playable list counts a stream visitor; the status row alone does not.
+    await wait(700);
+    const usage = await (await fetch(
+      `http://127.0.0.1:${PORT}/analytics.json?days=30&token=fixture-analytics-token`,
+    )).json();
+    assert.equal(usage.ok, true, JSON.stringify(usage));
+    assert.equal(usage.stream.visitorDays, 1, `same-day requests must dedupe: ${JSON.stringify(usage.stream)}`);
+    assert.ok(usage.stream.requests >= 2, `expected both stream requests: ${JSON.stringify(usage.stream)}`);
+    assert.equal(usage.stream.empty, 0, 'playable lists must not count as empty');
+    assert.ok(usage.active.visitorDays >= 1, 'broad addon visits should still be counted');
+
+    const dashboard = await (await fetch(
+      `http://127.0.0.1:${PORT}/analytics?token=fixture-analytics-token`,
+    )).text();
+    assert.match(dashboard, /Stream visitor days/);
+    assert.match(dashboard, /class="bar-hit"/);
+    assert.match(dashboard, /data-visitors="\d+"/);
+    assert.match(dashboard, /role="tooltip"/);
+    assert.match(dashboard, /All addon visitors/);
 
     const srch = await (await fetch(`${base}/catalog/movie/f1.json?search=abu%20dhabi`)).json();
     assert.ok(srch.metas.every((m) => m.name.toLowerCase().includes('abu dhabi')));
@@ -665,6 +769,107 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
   } finally {
     child.kill();
     fixtureServer.close();
+  }
+});
+
+// ── end-to-end: analytics API, token gate, dashboard, /debug redaction ──
+await test('end-to-end: analytics is token-gated and /debug is redacted', async () => {
+  const analyticsFile = path.join(TMP, 'analytics-e2e.db');
+  try { fs.unlinkSync(analyticsFile); } catch { /* first run */ }
+  const TOKEN = 'analytics-test-token';
+  const base = 'http://127.0.0.1:45994';
+  const { child, logs } = spawnServer({
+    PORT: '45994',
+    F1_AUTO_START: '0',
+    F1_ANALYTICS: '1',
+    F1_ANALYTICS_TOKEN: TOKEN,
+    F1_ADMIN_TOKEN: 'admin-test-token',
+    F1_ANALYTICS_DB: analyticsFile,
+    F1_ANALYTICS_SECRET: 'test-analytics-secret',
+  });
+  let second;
+  try {
+    let up = false;
+    for (let i = 0; i < 60 && !up; i++) {
+      try { up = (await fetch(`${base}/status`)).ok; } catch { /* not yet */ }
+      if (!up) await wait(200);
+    }
+    assert.ok(up, `server did not start: ${logs()}`);
+
+    // A config-bearing addon request, forwarded from a client address.
+    const cfg = encodeConfig({
+      autoDiscover: false,
+      xtreamUrl: 'http://portal.example:8080',
+      xtreamUser: 'leak-user',
+      xtreamPass: 'leak-pass',
+    });
+    const man = await fetch(`${base}/${cfg}/manifest.json`, {
+      headers: { 'x-forwarded-for': '203.0.113.7' },
+    });
+    assert.equal(man.status, 200);
+
+    await wait(600);
+    const api = await (await fetch(`${base}/analytics.json?days=30&token=${TOKEN}`)).json();
+    assert.equal(api.ok, true, JSON.stringify(api));
+    assert.equal(api.series.length, 30);
+    assert.equal(api.timezone, 'UTC');
+    assert.ok(api.today.uniques >= 1, `expected a recorded visitor: ${JSON.stringify(api.today)}`);
+    assert.ok(api.active.visitorDays >= 1);
+
+    const wrong = await fetch(`${base}/analytics.json?token=wrong`);
+    assert.equal(wrong.status, 401);
+    const missing = await fetch(`${base}/analytics.json`);
+    assert.equal(missing.status, 401);
+    const bearer = await fetch(`${base}/analytics.json`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(bearer.status, 200);
+
+    // The read-only token and the admin token are not interchangeable.
+    const crossAdmin = await fetch(`${base}/admin/refresh?token=${TOKEN}`);
+    assert.equal(crossAdmin.status, 401, 'analytics token must not force a harvest');
+    const crossAnalytics = await fetch(`${base}/analytics.json?token=admin-test-token`);
+    assert.equal(crossAnalytics.status, 401, 'admin token must not open analytics');
+
+    const pageRes = await fetch(`${base}/analytics?token=${TOKEN}`);
+    const html = await pageRes.text();
+    assert.equal(pageRes.status, 200);
+    assert.match(html, /Stream visitor days/);
+    assert.match(html, /No stream pulls yet/, 'a manifest visit alone is not a stream pull');
+    assert.match(html, /All addon visitors/);
+    assert.match(html, /Daily-only hashes/);
+    assert.match(html, /View daily numbers/);
+    assert.ok(!html.includes('class="bar-hit"'), 'a zero-stream window must not draw an empty chart');
+    assert.ok(!html.includes('203.0.113.7'), 'raw address must not reach the dashboard');
+
+    const dbg = await (await fetch(`${base}/debug`)).json();
+    assert.equal(dbg.analytics.enabled, true);
+    const trace = JSON.stringify(dbg.recentRequests);
+    assert.ok(!trace.includes(cfg), 'the config segment leaked into /debug');
+    assert.ok(!trace.includes('leak-pass'), 'credentials leaked into /debug');
+    assert.ok(!trace.includes('admin-test-token'), 'admin token leaked into /debug');
+    assert.ok(trace.includes('<config:redacted>'), 'config path should be visibly redacted');
+    assert.ok(trace.includes('token=<redacted>'), 'query tokens should be visibly redacted');
+
+    // With no token configured the whole surface is disabled, like /admin.
+    second = spawnServer({
+      PORT: '45995',
+      F1_AUTO_START: '0',
+      F1_ANALYTICS: '1',
+      F1_ANALYTICS_TOKEN: '',
+      F1_ANALYTICS_DB: analyticsFile,
+    }).child;
+    let up2 = false;
+    for (let i = 0; i < 60 && !up2; i++) {
+      try { up2 = (await fetch('http://127.0.0.1:45995/status')).ok; } catch { /* not yet */ }
+      if (!up2) await wait(200);
+    }
+    assert.ok(up2, 'second server did not start');
+    const disabled = await fetch('http://127.0.0.1:45995/analytics.json?token=anything');
+    assert.equal(disabled.status, 404);
+  } finally {
+    child.kill();
+    second?.kill();
   }
 });
 

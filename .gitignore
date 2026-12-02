@@ -4,3 +4,7 @@ data/
 .env
 _reference/
 beamup.json 
+
+# Impeccable design artifacts and local runtime state (not part of the addon)
+.impeccable/
+PRODUCT.md

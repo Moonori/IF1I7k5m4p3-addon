@@ -6,12 +6,18 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseConfig } from './config.js';
 import { sessionsInWindow } from './espn.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
 import { TORBOX_REFERRAL } from './format.js';
+import {
+  analyticsStatus, analyticsSummary, recordStreamRequest, recordVisit,
+} from './analytics.js';
+import { analyticsPage } from './dashboard.js';
+import { redactPath } from './redact.js';
 
 const PORT = Number(process.env.PORT || 7000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -19,8 +25,13 @@ const HOST = process.env.HOST || '0.0.0.0';
 // Admin secret for /admin/refresh. Required — the endpoint is disabled when unset.
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
+// Read-only analytics secret. Deliberately separate from the harvest admin
+// token: sharing the dashboard must not grant the ability to force a scan.
+// Both /analytics and /analytics.json are disabled (404) when unset.
+const ANALYTICS_TOKEN = process.env.F1_ANALYTICS_TOKEN || '';
+
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.13';
+const VERSION = '0.6.0';
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
 // derived from the request on every host; PUBLIC_BASE_URL is only an optional
@@ -104,7 +115,9 @@ const recent = [];
 app.use('/*', async (c, next) => {
   const started = Date.now();
   await next();
-  const path = new URL(c.req.url).pathname;
+  // Redact before the path is stored or logged. `/<config>/...` carries
+  // portal credentials, and `?token=` carries an admin secret.
+  const path = redactPath(new URL(c.req.url).pathname + new URL(c.req.url).search);
   const entry = {
     at: new Date().toISOString(),
     method: c.req.method,
@@ -118,6 +131,59 @@ app.use('/*', async (c, next) => {
   if (recent.length > 60) recent.shift();
   console.log(`[http] ${entry.method} ${path} ${entry.status} ${entry.ms}ms ua="${entry.ua}"`);
 });
+
+// ── analytics: aggregate, non-blocking ───────────────────────────────────
+// Operator routes and immutable assets are excluded, as are failed requests
+// (a 404 probe or a broken config is not a viewing session). recordVisit()
+// never throws and never awaits storage on the request path.
+const ANALYTICS_EXCLUDED = /^\/(?:logo(?:-wide)?\.png|favicon\.ico|robots\.txt|status|debug|admin(?:\/|$)|analytics(?:\.json)?\/?$)/;
+
+function clientIdentity(c) {
+  const cf = (c.req.header('cf-connecting-ip') || '').trim();
+  if (cf) return cf;
+  const forwarded = c.req.header('x-forwarded-for');
+  if (forwarded) return forwarded.split(',')[0].trim();
+  const real = (c.req.header('x-real-ip') || '').trim();
+  if (real) return real;
+  return c.env?.incoming?.socket?.remoteAddress || 'unknown';
+}
+
+app.use('/*', async (c, next) => {
+  await next();
+  if (c.req.method !== 'GET' || c.res.status >= 400) return;
+  if (ANALYTICS_EXCLUDED.test(new URL(c.req.url).pathname)) return;
+  recordVisit(clientIdentity(c));
+});
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+/**
+ * Gate for the read-only analytics surface. Returns a Response to send, or
+ * null when the caller is authorised. Unset token = disabled (404), matching
+ * the existing admin endpoint; a wrong token is 401.
+ */
+function analyticsGate(c) {
+  if (!ANALYTICS_TOKEN) {
+    return c.json({ error: 'analytics disabled (F1_ANALYTICS_TOKEN not set)' }, 404);
+  }
+  const header = c.req.header('authorization') || '';
+  const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+  const supplied = bearer || c.req.query('token') || '';
+  if (!supplied || !safeEqual(supplied, ANALYTICS_TOKEN)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  return null;
+}
+
+function analyticsDays(c) {
+  const n = Number(c.req.query('days'));
+  if (!Number.isFinite(n)) return 30;
+  return Math.max(7, Math.min(90, Math.floor(n)));
+}
 
 function manifest(base = '') {
   const search = [{ name: 'search', isRequired: false }];
@@ -207,8 +273,26 @@ app.get('/debug', async (c) => {
       start: s.start.toISOString(),
     })),
     harvest: getStatus(),
+    analytics: analyticsStatus(),
     recentRequests: recent.slice(-40),
   });
+});
+
+// ── operator analytics (read-only) ───────────────────────────────────────
+// Separate token from /admin/refresh. `?token=` is accepted for a browser
+// address bar; API clients can send `Authorization: Bearer <token>`.
+app.get('/analytics.json', async (c) => {
+  const denied = analyticsGate(c);
+  if (denied) return denied;
+  return c.json(await analyticsSummary({ days: analyticsDays(c) }));
+});
+
+app.get('/analytics', async (c) => {
+  const denied = analyticsGate(c);
+  if (denied) return denied;
+  const days = analyticsDays(c);
+  const data = await analyticsSummary({ days });
+  return c.html(analyticsPage({ data, token: ANALYTICS_TOKEN, days }));
 });
 
 // ── unprefixed (default config) resources ────────────────────────────────
@@ -355,7 +439,13 @@ async function streamHandler(c, cfg) {
     // gracefully, but the failure is logged with enough context to debug.
     console.error(`[stream] ${s.id} failed: ${e?.message ?? e}${e?.stack ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}`);
   }
+  const playable = feeds.filter((f) => f?.url).length;
   console.log(`[stream] ${s.id} -> ${feeds.length} feeds in ${Date.now() - started}ms`);
+
+  // The status row is not playable, so `playable` is the true stream count.
+  // This is the metric the dashboard headline reports, not the broader
+  // "touched the addon" visit recorded by the middleware.
+  recordStreamRequest(clientIdentity(c), { hasStreams: playable > 0 });
 
   return c.json({ streams: feeds }, 200, { 'cache-control': 'no-store' });
 }
