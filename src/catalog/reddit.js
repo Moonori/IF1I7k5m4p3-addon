@@ -250,35 +250,58 @@ export function decodeXmlEntities(s) {
     .replaceAll('&amp;', '&');
 }
 
-function isPasteSite(url) {
-  return PASTE_DOMAINS.some((d) => url.includes(d));
+/**
+ * Parse a paste URL and verify its actual HTTP(S) hostname. A domain is valid
+ * only as an exact match or a real subdomain; matching text in the path, query,
+ * username, or a lookalike hostname does not count.
+ */
+function parsePasteUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? ''));
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  // A trailing dot is the fully-qualified form of the same DNS hostname.
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  const domain = PASTE_DOMAINS.find((d) => host === d || host.endsWith(`.${d}`));
+  return domain ? { parsed, domain } : null;
 }
 
-function lastPathSegment(url) {
-  let s = url;
-  const h = s.indexOf('#');
-  if (h >= 0) s = s.slice(0, h);
-  const q = s.indexOf('?');
-  if (q >= 0) s = s.slice(0, q);
-  const slash = s.lastIndexOf('/');
-  return slash >= 0 ? s.slice(slash + 1) : s;
+export function isPasteSite(url) {
+  return parsePasteUrl(url) !== null;
 }
 
-async function fetchPaste(url) {
-  if (url.includes('pastebin.com/') && !url.includes('/raw/')) {
-    return httpText(`https://pastebin.com/raw/${lastPathSegment(url)}`);
+function lastPathSegment(parsed) {
+  const path = parsed.pathname || '';
+  const slash = path.lastIndexOf('/');
+  return slash >= 0 ? path.slice(slash + 1) : path;
+}
+
+export async function fetchPaste(url) {
+  const paste = parsePasteUrl(url);
+  // Never download an invalid, non-HTTP(S), or non-allowlisted URL. Enforce the
+  // allowlist here too, rather than relying only on the caller's isPasteSite().
+  if (!paste) return null;
+
+  const { parsed, domain } = paste;
+  const path = parsed.pathname || '';
+  if (domain === 'pastebin.com' && !path.includes('/raw/')) {
+    return httpText(`https://pastebin.com/raw/${lastPathSegment(parsed)}`);
   }
-  if (url.includes('pastes.dev/')) {
-    return httpText(`https://api.pastes.dev/${lastPathSegment(url)}`);
+  if (domain === 'pastes.dev') {
+    return httpText(`https://api.pastes.dev/${lastPathSegment(parsed)}`);
   }
-  if (url.includes('rentry.co/') && !url.includes('/raw')) {
-    return httpText(`https://rentry.co/${lastPathSegment(url)}/raw`);
+  if (domain === 'rentry.co' && !path.includes('/raw')) {
+    return httpText(`https://rentry.co/${lastPathSegment(parsed)}/raw`);
   }
-  if (url.includes('paste.sh/')) {
+  if (domain === 'paste.sh') {
     // Encrypted paste.sh links need its client-side decryptor; skip them.
     return null;
   }
-  return httpText(url);
+  return httpText(parsed.href);
 }
 
 function postBodies(posts) {

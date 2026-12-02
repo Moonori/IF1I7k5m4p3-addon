@@ -33,7 +33,9 @@ const { parseM3U, parseXMLTV } = await import('../src/sources/m3u.js');
 const { encodeConfig, parseConfig } = await import('../src/config.js');
 const { parseScoreboard } = await import('../src/espn.js');
 const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/catalog/cloudvault.js');
-const { extractPortals, decodeXmlEntities } = await import('../src/catalog/reddit.js');
+const {
+  extractPortals, decodeXmlEntities, isPasteSite, fetchPaste,
+} = await import('../src/catalog/reddit.js');
 const { buildStream } = await import('../src/format.js');
 const portals = await import('../src/portals.js');
 const { encryptState, decryptState } = await import('../src/harvester.js');
@@ -135,6 +137,77 @@ await test('Reddit XML entities decode exactly once', () => {
   assert.equal(decodeXmlEntities('&amp;lt;tag&amp;gt;'), '&lt;tag&gt;');
   assert.equal(decodeXmlEntities('&amp;quot;'), '&quot;');
   assert.equal(decodeXmlEntities('&amp;amp;'), '&amp;');
+});
+await test('Paste-site validation uses the parsed HTTP(S) hostname', () => {
+  const allowed = [
+    'https://pastebin.com/abc',
+    'https://www.pastebin.com/abc',
+    'https://pastebin.com./abc',
+    'HTTPS://PASTEBIN.COM/abc',
+    'http://rentry.co/abc',
+    'https://justpaste.it/abc',
+  ];
+  for (const url of allowed) assert.ok(isPasteSite(url), `should allow ${url}`);
+
+  const rejected = [
+    'https://pastebin.com.evil.example/abc',
+    'https://evil.example/pastebin.com/abc',
+    'https://evil.example/?next=pastebin.com/abc',
+    'https://pastebin.com@evil.example/abc',
+    'https://notpastebin.com/abc',
+    'https://justpaste.it.evil.example/abc',
+    'file://pastebin.com/etc/passwd',
+    'ftp://pastebin.com/abc',
+    'not a url',
+  ];
+  for (const url of rejected) assert.equal(isPasteSite(url), false, `should reject ${url}`);
+});
+await test('fetchPaste preserves raw conversions and never fetches lookalike hosts', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return { ok: true, text: async () => 'paste text' };
+  };
+
+  try {
+    const valid = [
+      'https://pastebin.com/abc',
+      'https://pastebin.com/raw/abc',
+      'https://pastebin.com/abc?next=/raw/other',
+      'https://pastes.dev/abc',
+      'https://rentry.co/abc',
+      'https://rentry.co/abc/raw',
+      'https://justpaste.it/abc',
+    ];
+    for (const url of valid) {
+      assert.equal(await fetchPaste(url), 'paste text', `should fetch ${url}`);
+    }
+
+    const skipped = [
+      'https://paste.sh/abc',
+      'https://pastebin.com.evil.example/abc',
+      'https://evil.example/pastebin.com/abc',
+      'https://pastebin.com@evil.example/abc',
+      'ftp://pastebin.com/abc',
+      'not a url',
+    ];
+    for (const url of skipped) {
+      assert.equal(await fetchPaste(url), null, `should skip ${url}`);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(calls, [
+    'https://pastebin.com/raw/abc',
+    'https://pastebin.com/raw/abc',
+    'https://pastebin.com/raw/abc',
+    'https://api.pastes.dev/abc',
+    'https://rentry.co/abc/raw',
+    'https://rentry.co/abc/raw',
+    'https://justpaste.it/abc',
+  ], 'only validated URLs and intended raw conversions should be requested');
 });
 
 // ── unit: M3U / XMLTV ──

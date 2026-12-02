@@ -20,7 +20,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.5.12';
+const VERSION = '0.5.13';
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
 // derived from the request on every host; PUBLIC_BASE_URL is only an optional
