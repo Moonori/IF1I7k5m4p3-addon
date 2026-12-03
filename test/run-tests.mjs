@@ -304,8 +304,14 @@ await test('configure renderer: inline client script parses as JavaScript', asyn
     status: { hits: 0, aliveHits: 0, updatedAt: 0 },
     harvest: { refreshMs: 300000 }, version: '0.6.0', referral: 'https://example.test',
   });
-  const source = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i)?.[1];
-  assert.ok(source, 'inline client script is present');
+  const startMarker = '<script>';
+  const endMarker = '</script>';
+  const start = html.indexOf(startMarker);
+  assert.notEqual(start, -1, 'inline client script is present');
+  const end = html.indexOf(endMarker, start + startMarker.length);
+  assert.ok(end > start, 'inline client script has a closing tag');
+  const source = html.slice(start + startMarker.length, end);
+  assert.ok(source.trim(), 'inline client script is not empty');
   assert.doesNotThrow(() => new vm.Script(source), 'client script must compile in the browser');
 });
 await test('harvest refresh API: empty token makes no request', async () => {
