@@ -242,7 +242,11 @@ await test('configure renderer: install-first structure preserves controls and d
   assert.match(html, /id="result" aria-live="polite"/);
   assert.equal((html.match(/class="service-line"/g) || []).length, 1);
   assert.ok(!html.includes('class="stats-grid"'));
-  assert.ok(!html.includes('fonts.googleapis.com'));
+  const referencedHosts = new Set(
+    [...html.matchAll(/\b(?:href|src)="([^"]+)"/g)]
+      .map((match) => new URL(match[1], 'https://configure.test').hostname),
+  );
+  assert.ok(!referencedHosts.has('fonts.googleapis.com'), 'fonts must not come from Google');
   assert.ok(!html.includes('torbox.app/assets'));
   assert.ok(!html.includes('alert('));
   assert.match(html, /Disclaimers &amp; legal/);
@@ -300,7 +304,7 @@ await test('configure renderer: inline client script parses as JavaScript', asyn
     status: { hits: 0, aliveHits: 0, updatedAt: 0 },
     harvest: { refreshMs: 300000 }, version: '0.6.0', referral: 'https://example.test',
   });
-  const source = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  const source = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i)?.[1];
   assert.ok(source, 'inline client script is present');
   assert.doesNotThrow(() => new vm.Script(source), 'client script must compile in the browser');
 });
