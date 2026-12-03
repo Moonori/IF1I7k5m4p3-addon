@@ -316,12 +316,12 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
 }
 
 .footer {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  display: flex; align-items: baseline; gap: 12px 24px; flex-wrap: wrap;
   margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--line);
   color: var(--faint); font-size: 12px;
 }
 .footer p { margin: 0; max-width: 72ch; text-wrap: pretty; }
-.footer nav { display: flex; gap: 16px; }
+.footer nav { display: flex; gap: 16px; margin-left: auto; }
 .footer a { color: var(--muted); }
 .version-indicator { color: var(--faint); font-variant-numeric: tabular-nums; }
 
@@ -383,6 +383,9 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
   .refresh-dialog form { padding: 20px; }
   .dialog-actions { flex-direction: column-reverse; }
   .dialog-button { width: 100%; }
+  .footer p { flex: 1 1 100%; }
+  .footer nav { margin-left: 0; }
+  .footer .version-indicator { margin-left: auto; }
   .ledger dl { grid-template-columns: 1fr; }
   .ledger dl > div:nth-child(2) { border-top: 1px solid var(--line); }
 }

@@ -369,6 +369,27 @@ await test('analytics renderer: exposes the shared version footer', async () => 
   });
   assert.match(html, /F1 Live v0\.6\.0/);
 });
+await test('analytics renderer: footer aligns first baselines and groups metadata', async () => {
+  const { analyticsPage } = await import('../src/dashboard.js');
+  const html = analyticsPage({
+    data: { ok: true, generatedAt: new Date().toISOString(), series: [], active: {}, stream: {} },
+    token: 't', days: 30, version: '0.6.1',
+  });
+  const footerRule = html.match(/(?:^|\n)\.footer \{([^}]*)\}/)?.[1] ?? '';
+  const navRule = html.match(/(?:^|\n)\.footer nav \{([^}]*)\}/)?.[1] ?? '';
+  assert.match(footerRule, /align-items:\s*baseline/);
+  assert.doesNotMatch(footerRule, /justify-content:\s*space-between/);
+  assert.match(navRule, /margin-left:\s*auto/);
+});
+await test('release: package metadata and server agree on v0.6.1', () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
+  const server = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
+  assert.equal(pkg.version, '0.6.1');
+  assert.equal(lock.version, '0.6.1');
+  assert.equal(lock.packages[''].version, '0.6.1');
+  assert.match(server, /const VERSION = '0\.6\.1';/);
+});
 
 // ── unit: catalog parsing ──
 await test('Cloud Vault CSV parser', () => {
