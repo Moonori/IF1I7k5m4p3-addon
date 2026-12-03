@@ -2,20 +2,13 @@
 // No client framework, no external assets: the token stays in this document's
 // URL, so the page must not make third-party requests.
 
+import { esc, versionFooter } from './html.js';
+
 const numberFmt = new Intl.NumberFormat('en-US');
 const dayFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 const longDayFmt = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
 });
-
-function esc(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function num(value) {
   return numberFmt.format(Number(value) || 0);
@@ -36,7 +29,7 @@ function rangeHref(days, token) {
   return `?days=${days}&amp;token=${encodeURIComponent(token)}`;
 }
 
-export function analyticsPage({ data, token, days }) {
+export function analyticsPage({ data, token, days, version }) {
   const series = Array.isArray(data.series) ? data.series : [];
   const active = data.active ?? {};
   const stream = data.stream ?? {};
@@ -155,12 +148,17 @@ a:hover { text-decoration-color: var(--accent); }
 .shell { max-width: 1180px; margin: 0 auto; padding: 24px 24px 56px; }
 
 .topbar {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
   padding-bottom: 18px; border-bottom: 1px solid var(--line);
 }
 .brand { display: inline-flex; align-items: center; min-height: 44px; }
 .brand img { display: block; width: 88px; height: auto; }
-.topbar-meta { display: flex; align-items: center; gap: 18px; font-size: 13px; color: var(--faint); }
+.topbar-meta { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--faint); }
+.refresh-open {
+  min-height: 44px; padding: 0 13px; border: 1px solid var(--line-strong); border-radius: 8px;
+  background: transparent; color: var(--text); font: 600 12px/1 var(--sans); cursor: pointer;
+}
+.refresh-open:hover { background: var(--panel-2); border-color: var(--faint); }
 .topbar-meta a, .footer a { display: inline-flex; align-items: center; min-height: 44px; color: var(--muted); }
 .chip {
   display: inline-flex; align-items: center; gap: 7px;
@@ -325,6 +323,42 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
 .footer p { margin: 0; max-width: 72ch; text-wrap: pretty; }
 .footer nav { display: flex; gap: 16px; }
 .footer a { color: var(--muted); }
+.version-indicator { color: var(--faint); font-variant-numeric: tabular-nums; }
+
+.refresh-dialog {
+  width: min(460px, calc(100% - 32px)); max-height: calc(100vh - 48px); padding: 0; overflow-y: auto;
+  border: 1px solid var(--line-strong); border-radius: 14px;
+  background: var(--panel); color: var(--text); box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6);
+  overscroll-behavior: contain;
+}
+.refresh-dialog::backdrop { background: rgba(2, 4, 8, 0.76); }
+.refresh-dialog form { padding: 24px; }
+.refresh-dialog h2 { margin: 0 0 10px; color: var(--text); font-size: 19px; }
+.refresh-dialog p { margin: 0 0 17px; color: var(--muted); font-size: 13px; text-wrap: pretty; }
+.refresh-dialog label { display: block; margin-bottom: 7px; color: var(--text); font-size: 13px; font-weight: 600; }
+.refresh-dialog input {
+  width: 100%; min-height: 46px; padding: 10px 12px; margin-bottom: 8px;
+  border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--bg); color: var(--text); font: 14px/1.4 var(--sans);
+}
+.refresh-dialog input:focus { border-color: var(--text); }
+.refresh-dialog .token-note { margin-bottom: 18px; color: var(--faint); font-size: 12px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.dialog-button {
+  min-height: 44px; padding: 0 16px; border: 1px solid var(--line-strong); border-radius: 7px;
+  background: transparent; color: var(--text); font: 600 13px/1 var(--sans); cursor: pointer;
+}
+.dialog-button:hover { background: var(--panel-2); }
+.dialog-button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+.dialog-button.primary:hover { background: #c40500; }
+.dialog-button:disabled { opacity: 0.55; cursor: wait; }
+.dialog-button[hidden] { display: none; }
+.refresh-dialog input:disabled { opacity: 0.55; }
+#refresh-result:empty { display: none; }
+.refresh-message { margin: 15px 0 0 !important; padding: 12px 13px; border-radius: 8px; font-size: 13px !important; }
+.refresh-message.error { border: 1px solid #6e3533; background: #251415; color: #ffc5c0 !important; }
+.refresh-message.success { border: 1px solid #285540; background: #10241b; color: #a6e4c2 !important; }
+.refresh-message a { display: inline-block; margin-left: 5px; color: inherit; }
 
 @media (max-width: 900px) {
   .grid { grid-template-columns: minmax(0, 1fr); }
@@ -344,7 +378,11 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
   .axis-y { left: -32px; width: 26px; }
   .axis-x { margin-left: 32px; }
   figcaption { margin-left: 0; }
-  .topbar-meta .chip { display: none; }
+  .topbar-meta .chip { padding: 4px 8px; font-size: 11px; }
+  .topbar-meta { gap: 10px; }
+  .refresh-dialog form { padding: 20px; }
+  .dialog-actions { flex-direction: column-reverse; }
+  .dialog-button { width: 100%; }
   .ledger dl { grid-template-columns: 1fr; }
   .ledger dl > div:nth-child(2) { border-top: 1px solid var(--line); }
 }
@@ -358,7 +396,8 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
       <img src="/logo.png" alt="F1 Live" width="88" height="50" fetchpriority="high">
     </a>
     <div class="topbar-meta">
-      <span class="chip">Read-only</span>
+      <span class="chip">Analytics read-only</span>
+      <button class="refresh-open" id="refresh-open" type="button">Force Refresh</button>
       <a href="/status">Addon status</a>
     </div>
   </header>
@@ -404,7 +443,7 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
           <p>${num(active.visitorDays)} visitor-days were recorded, but no stream list has returned a playable feed. The daily table below still shows both counts.</p>
           <a class="button" href="/configure">Open the configure page</a>
         </div>` : `<figure class="chart">
-          <p class="sr-only" id="chart-keys">Hover a bar, or focus the chart and use the arrow keys, to read each day's stream visitor count.</p>
+          <p class="sr-only" id="chart-keys">Select a bar, or focus the chart and use the arrow keys, to read each day's stream visitor count.</p>
           <div class="plot" role="group" aria-label="${esc(chartLabel)}" aria-describedby="chart-keys">
             <span class="gridline top" aria-hidden="true"></span>
             <span class="gridline mid" aria-hidden="true"></span>
@@ -421,7 +460,7 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
             <span>${esc(shortDay(series[Math.floor(series.length / 2)].date))}</span>
             <span>${esc(shortDay(series[series.length - 1].date))}</span>
           </div>
-          <figcaption>Daily unique stream visitors. Hover a bar for the exact count; the red bar is today. The daily table below also shows all addon visitors.</figcaption>
+          <figcaption>Daily unique stream visitors. Select a bar for the exact count; the red bar is today. The daily table below also shows all addon visitors.</figcaption>
         </figure>`}
 
         ${!hasAny ? '' : `<details class="data">
@@ -463,8 +502,25 @@ figcaption { margin: 14px 0 0 38px; color: var(--faint); font-size: 12px; text-w
       <a href="/configure">Configure</a>
       <a href="/status">Status</a>
     </nav>
+    ${versionFooter(version)}
   </footer>
 </div>
+<dialog class="refresh-dialog" id="refresh-dialog" aria-labelledby="refresh-title" aria-describedby="refresh-desc">
+  <form id="refresh-form" method="dialog" novalidate>
+    <h2 id="refresh-title">Force a harvest refresh</h2>
+    <p id="refresh-desc">Start a new portal scan now. Enter the harvest admin token, which is different from the analytics token. It is used once and never stored.</p>
+    <label for="refresh-token">Harvest admin token</label>
+    <input id="refresh-token" name="adminToken" type="password" autocomplete="off" spellcheck="false" required>
+    <p class="token-note">This is the value of <code>F1_ADMIN_TOKEN</code>, not your analytics token.</p>
+    <div id="refresh-result" aria-live="polite" aria-atomic="true"></div>
+    <div class="dialog-actions">
+      <button class="dialog-button" id="refresh-cancel" type="button">Cancel</button>
+      <button class="dialog-button primary" id="refresh-submit" type="submit">Start Harvest</button>
+      <button class="dialog-button primary" id="refresh-done" type="button" hidden>Done</button>
+    </div>
+  </form>
+</dialog>
+<script type="module" src="/ui/harvest-refresh.js"></script>
 <script>
 (() => {
   const plot = document.querySelector('.plot');

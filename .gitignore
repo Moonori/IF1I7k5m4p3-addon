@@ -2,9 +2,12 @@ node_modules/
 data/
 *.log
 .env
+.env.*
+!.env.example
 _reference/
-beamup.json 
+beamup.json
 
-# Impeccable design artifacts and local runtime state (not part of the addon)
+# Impeccable design artifacts and local agent state (not part of the addon)
 .impeccable/
+.superpowers/
 PRODUCT.md

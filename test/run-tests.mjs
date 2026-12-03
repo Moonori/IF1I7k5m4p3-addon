@@ -174,6 +174,192 @@ await test('analytics helpers: day math and empty comparisons', () => {
   assert.equal(changePct(0, 4), -100);
 });
 
+await test('analytics page: touch copy, visible read-only status, terminal refresh action', async () => {
+  const { analyticsPage } = await import('../src/dashboard.js');
+  const series = Array.from({ length: 30 }, (_, index) => {
+    const date = new Date(Date.UTC(2026, 10, 4) + index * 86400000).toISOString().slice(0, 10);
+    return { date, uniques: 3, streamUniques: index % 5 };
+  });
+  const data = {
+    ok: true,
+    generatedAt: '2026-12-03T12:00:00.000Z',
+    storage: 'libSQL',
+    series,
+    active: { visitorDays: 60 },
+    stream: {
+      visitorDays: 42, requests: 21, empty: 2, emptyPct: 9.5,
+      previous: 30, changePct: 40, peak: { date: series[20].date, uniques: 4 },
+    },
+    today: { uniques: 3, streamUniques: 4 },
+    yesterday: { uniques: 2, streamUniques: 1 },
+  };
+  const html = analyticsPage({ data, token: 'test-token', days: 30, version: '0.6.0' });
+  assert.match(html, /Select a bar/);
+  assert.ok(!html.includes('Hover a bar'), 'chart copy must work for touch, not hover');
+  assert.match(html, /Analytics read-only/);
+  assert.ok(!html.includes('.topbar-meta .chip { display: none; }'), 'read-only status must stay visible on phones');
+  assert.match(html, /id="refresh-done"[^>]*hidden/);
+});
+
+await test('html helpers: escapes values and renders the shared version footer', async () => {
+  const { esc, versionFooter } = await import('../src/html.js');
+  assert.equal(esc('<&"'), '&lt;&amp;&quot;');
+  assert.match(versionFooter('0.6.0'), /F1 Live v0\.6\.0/);
+  assert.ok(versionFooter('<x>').includes('&lt;x&gt;'));
+  assert.match(versionFooter('0.6.0'), /translate="no"/);
+});
+await test('configure renderer: exposes the shared version footer', async () => {
+  const { configurePage } = await import('../src/configure.js');
+  const html = configurePage({
+    status: { hits: 4, aliveHits: 2, updatedAt: 0 },
+    harvest: { refreshMs: 300000 }, version: '0.6.0', referral: 'https://example.test',
+  });
+  assert.match(html, /F1 Live v0\.6\.0/);
+});
+await test('configure renderer: install-first structure preserves controls and disclaimers', async () => {
+  const { configurePage } = await import('../src/configure.js');
+  const render = (prefill = null) => configurePage({
+    prefill,
+    status: { hits: 4, aliveHits: 2, updatedAt: 0 },
+    harvest: { refreshMs: 300000 }, version: '0.6.0', referral: 'https://example.test',
+  });
+  const html = render();
+  const prefilled = render({
+    autoDiscover: false, redditCatalog: true, maxStreams: 35, firstRunWaitMs: 9000,
+  });
+  assert.match(html, /01 · GENERATE/);
+  assert.match(html, /02 · CHOOSE/);
+  assert.match(html, /03 · INSTALL/);
+  assert.match(html, /<details[^>]*id="advanced"(?! open)/);
+  assert.match(prefilled, /<details[^>]*id="advanced" open/);
+  for (const id of ['auto', 'reddit', 'en', 'strict', 'epg', 'max', 'wait']) {
+    assert.match(html, new RegExp(`for="${id}"`), `label for ${id}`);
+    assert.match(html, new RegExp(`id="${id}"`), `control ${id}`);
+  }
+  assert.match(prefilled, /value="35"/);
+  assert.match(prefilled, /value="9000"/);
+  assert.match(html, /id="generate"/);
+  assert.match(html, /id="result" aria-live="polite"/);
+  assert.equal((html.match(/class="service-line"/g) || []).length, 1);
+  assert.ok(!html.includes('class="stats-grid"'));
+  assert.ok(!html.includes('fonts.googleapis.com'));
+  assert.ok(!html.includes('torbox.app/assets'));
+  assert.ok(!html.includes('alert('));
+  assert.match(html, /Disclaimers &amp; legal/);
+  assert.match(html, /does <strong>not host<\/strong> any video content/);
+  assert.match(html, /<strong>not affiliated<\/strong> with Formula 1/);
+  assert.match(html, /quality, and language are <strong>not guaranteed<\/strong>/);
+  assert.match(html, /comply with local laws and terms of service/);
+  assert.match(html, /Schedule data sourced from a public API/);
+});
+await test('configure renderer: TorBox referral is a prominent banner with one secondary action', async () => {
+  const { configurePage } = await import('../src/configure.js');
+  const html = configurePage({
+    status: { hits: 4, aliveHits: 2, updatedAt: 0 },
+    harvest: { refreshMs: 300000 }, version: '0.6.0',
+    referral: 'https://example.test/referral',
+  });
+  assert.match(html, /<aside class="referral" aria-labelledby="referral-title">/);
+  assert.match(html, /<h2 id="referral-title">Get 3&nbsp;months free on TorBox<\/h2>/);
+  assert.match(html, /Use my referral link to support me and get 3&nbsp;months extra free on TorBox with the 1&nbsp;year plan\./);
+  assert.match(html, /class="referral-mark" aria-hidden="true"/);
+  assert.match(html, /<svg[^>]*viewBox="367 308 766 884"/);
+  assert.match(html, /fill="#00444D"/);
+  assert.match(html, /fill="#34BA90"/);
+  assert.match(html, /fill="#52A153"/);
+  assert.match(html, /fill="#FFFFFF"/);
+  assert.ok(!html.includes('class="st0"'), 'the vendored logo must not leak Illustrator style classes');
+  assert.match(html, /class="btn btn-secondary referral-cta"/);
+  assert.match(html, /href="https:\/\/example\.test\/referral"/);
+  assert.match(html, /target="_blank"/);
+  assert.match(html, /rel="noopener noreferrer"/);
+  assert.match(html, /referrerpolicy="no-referrer"/);
+  assert.match(html, /Purchase TorBox<span class="sr-only"> \(opens in a new tab\)<\/span>/);
+  assert.match(html, /Stream Formula&nbsp;1 in Stremio, Nuvio and AIOStreams/);
+  assert.ok(!html.includes('Configuration happens in your browser'));
+  assert.ok(!/referral-cta[^>]*btn-primary/.test(html), 'referral must not add a second red primary action');
+  assert.ok(!html.includes('torbox.app/assets'));
+});
+await test('configure renderer: legal disclosure text centers between its hairlines', async () => {
+  const { configurePage } = await import('../src/configure.js');
+  const html = configurePage({
+    status: { hits: 4, aliveHits: 2, updatedAt: 0 },
+    harvest: { refreshMs: 300000 }, version: '0.6.0', referral: 'https://example.test',
+  });
+  const legalRule = html.match(/(?:^|\n)\.legal \{([^}]*)\}/)?.[1] ?? '';
+  const summaryRule = html.match(/(?:^|\n)\.legal summary \{([^}]*)\}/)?.[1] ?? '';
+  assert.match(legalRule, /padding:\s*0(?:;|\s)/, 'legal row owns no uneven vertical padding');
+  assert.match(summaryRule, /display:\s*flex/);
+  assert.match(summaryRule, /align-items:\s*center/);
+  assert.match(summaryRule, /min-height:\s*56px/);
+});
+await test('configure renderer: inline client script parses as JavaScript', async () => {
+  const { configurePage } = await import('../src/configure.js');
+  const { default: vm } = await import('node:vm');
+  const html = configurePage({
+    status: { hits: 0, aliveHits: 0, updatedAt: 0 },
+    harvest: { refreshMs: 300000 }, version: '0.6.0', referral: 'https://example.test',
+  });
+  const source = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(source, 'inline client script is present');
+  assert.doesNotThrow(() => new vm.Script(source), 'client script must compile in the browser');
+});
+await test('harvest refresh API: empty token makes no request', async () => {
+  const { runHarvestRefresh } = await import('../src/client/harvest-refresh.js');
+  let calls = 0;
+  const result = await runHarvestRefresh({
+    token: '   ', fetchImpl: async () => { calls += 1; throw new Error('must not fetch'); },
+  });
+  assert.deepEqual(result, { kind: 'empty' });
+  assert.equal(calls, 0);
+});
+await test('harvest refresh API: encodes tokens and maps HTTP outcomes', async () => {
+  const { runHarvestRefresh } = await import('../src/client/harvest-refresh.js');
+  const calls = [];
+  const success = await runHarvestRefresh({
+    token: ' a b&c ',
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return { ok: true, status: 200, json: async () => ({ running: true }) };
+    },
+  });
+  assert.deepEqual(success, { kind: 'success', running: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/admin/refresh?token=a%20b%26c');
+  for (const [status, kind] of [[401, 'unauthorized'], [404, 'disabled'], [500, 'server']]) {
+    const result = await runHarvestRefresh({
+      token: 'token',
+      fetchImpl: async () => ({ ok: false, status, json: async () => ({ error: 'no' }) }),
+    });
+    assert.deepEqual(result, { kind }, `HTTP ${status}`);
+  }
+});
+await test('harvest refresh API: network failure has its own result', async () => {
+  const { runHarvestRefresh } = await import('../src/client/harvest-refresh.js');
+  const result = await runHarvestRefresh({
+    token: 'token', fetchImpl: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  assert.deepEqual(result, { kind: 'network' });
+});
+await test('harvest refresh API: timeout aborts a hung request', async () => {
+  const { runHarvestRefresh } = await import('../src/client/harvest-refresh.js');
+  const result = await runHarvestRefresh({
+    token: 'token', timeoutMs: 5,
+    fetchImpl: async (url, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    }),
+  });
+  assert.deepEqual(result, { kind: 'timeout' });
+});
+await test('analytics renderer: exposes the shared version footer', async () => {
+  const { analyticsPage } = await import('../src/dashboard.js');
+  const html = analyticsPage({
+    data: { ok: true, generatedAt: new Date().toISOString(), series: [], active: {}, stream: {} },
+    token: 't', days: 30, version: '0.6.0',
+  });
+  assert.match(html, /F1 Live v0\.6\.0/);
+});
+
 // ── unit: catalog parsing ──
 await test('Cloud Vault CSV parser', () => {
   assert.deepEqual(parseCsvLine('"http://a:8080","user","pass","x"'), ['http://a:8080', 'user', 'pass', 'x']);
@@ -504,7 +690,9 @@ async function waitForStatus(base, predicate, timeoutMs = 30000) {
 // ── end-to-end: BYO M3U ──
 await test('end-to-end: manifest → catalog → meta → stream (M3U)', async () => {
   const analyticsFile = path.join(TMP, 'analytics-fixture.db');
+  const harvestFile = path.join(TMP, 'harvest-m3u-fixture.json');
   try { fs.unlinkSync(analyticsFile); } catch { /* first run */ }
+  try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
   const fixtureM3U = [
     '#EXTM3U',
     '#EXTINF:-1 tvg-id="skyf1" group-title="Sports",EN: Sky Sports F1 HD',
@@ -537,6 +725,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     F1_ANALYTICS_TOKEN: 'fixture-analytics-token',
     F1_ANALYTICS_DB: analyticsFile,
     F1_ANALYTICS_SECRET: 'fixture-analytics-secret',
+    F1_HARVEST_FILE: harvestFile,
   });
   try {
     await wait(900);
@@ -620,8 +809,8 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(info.behaviorHints, undefined, 'status stream must not send hints');
     assert.equal(info.externalUrl, 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd',
       'status stream should open the TorBox referral in a browser');
-    assert.match(info.description, /^Streams found \d+ · Alive \d+ · Next refresh in /,
-      'status stream shows the live counters and next refresh');
+    assert.match(info.description, /^Streams found 0 · Alive 0 · Next refresh pending/,
+      `a clean M3U-only fixture has no harvest counters; actual: ${info.description}`);
     assert.match(info.description, / — Tap for a TorBox Referral$/,
       'status stream invites the TorBox referral tap');
 
@@ -841,6 +1030,21 @@ await test('end-to-end: analytics is token-gated and /debug is redacted', async 
     assert.match(html, /View daily numbers/);
     assert.ok(!html.includes('class="bar-hit"'), 'a zero-stream window must not draw an empty chart');
     assert.ok(!html.includes('203.0.113.7'), 'raw address must not reach the dashboard');
+
+    assert.match(html, /id="refresh-open"[^>]*>Force Refresh</);
+    assert.match(html, /<dialog[^>]*id="refresh-dialog"/);
+    assert.match(html, /<form id="refresh-form" method="dialog"/, 'a no-JS submit must never place the admin token in the URL');
+    assert.match(html, /for="refresh-token"/);
+    assert.match(html, /type="password"/);
+    assert.match(html, /harvest admin token/i);
+    assert.match(html, /different from the analytics token/i);
+    assert.match(html, /id="refresh-result" aria-live="polite"/);
+    assert.match(html, /<script type="module" src="\/ui\/harvest-refresh\.js"><\/script>/);
+    assert.ok(!html.includes('localStorage') && !html.includes('sessionStorage'), 'admin token must never be persisted');
+    const refreshModule = await fetch(`${base}/ui/harvest-refresh.js`);
+    assert.equal(refreshModule.status, 200);
+    assert.match(refreshModule.headers.get('content-type') || '', /javascript/);
+    assert.match(refreshModule.headers.get('cache-control') || '', /no-store/);
 
     const dbg = await (await fetch(`${base}/debug`)).json();
     assert.equal(dbg.analytics.enabled, true);
