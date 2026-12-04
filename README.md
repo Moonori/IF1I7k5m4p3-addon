@@ -2,7 +2,8 @@
 
 A Stremio addon that discovers live Formula 1 streams automatically. It scans a
 public catalog of IPTV portals, keeps the F1 channels, verifies they are alive,
-and exposes each Grand Prix session as a playable catalog item.
+and exposes each Grand Prix as two playable catalog items: a curated stream list
+and an All Sources list with every non-dead auto-discovered feed.
 
 Works with Stremio (Desktop, Web and the Live TV section), Nuvio, and
 AIOStreams.
@@ -26,16 +27,20 @@ The bare `/manifest.json` URL works too with the default configuration.
 | `/<config>/configure` | Setup page pre-filled from an encoded config |
 | `/manifest.json` | Addon manifest (default config) |
 | `/<config>/manifest.json` | Addon manifest (encoded config) |
-| `/<config>/catalog/{movie,tv}/f1.json` | Session catalog |
-| `/<config>/meta/{movie,tv}/<id>.json` | Session details |
-| `/<config>/stream/{movie,tv}/<id>.json` | Stream list for a session |
+| `/<config>/catalog/{movie,tv}/f1.json` | Grand Prix catalog |
+| `/<config>/meta/{movie,tv}/<id>.json` | Grand Prix details |
+| `/<config>/stream/{movie,tv}/<id>.json` | Stream list for a Grand Prix |
 | `/status` | Harvester status JSON (`?refresh=1` also forces a scan) |
 | `/admin/refresh?token=<F1_ADMIN_TOKEN>` | Admin: force a harvest now (requires `F1_ADMIN_TOKEN`) |
 | `/analytics?token=<F1_ANALYTICS_TOKEN>` | Read-only usage dashboard (30-day window, `?days=7\|30\|90`) |
 | `/analytics.json?token=<F1_ANALYTICS_TOKEN>` | Same data as JSON; `Authorization: Bearer` also accepted |
 | `/debug` | Manifest/session/request diagnostics (config and tokens redacted) |
 
-Sessions are exposed as both `movie` and `tv` items with the same IDs, so the
+Each Grand Prix appears twice in the catalog: `Name GP` keeps the curated
+channel-diverse selection capped by `maxStreams`, and `Name GP - All Sources`
+adds every non-dead auto-discovered feed, including backups and unverified
+feeds, with no `maxStreams` cap. All Sources excludes user M3U/Xtream feeds.
+Grand Prix items are exposed as both `movie` and `tv` with the same IDs, so the
 addon works in clients that only understand one of the two content types.
 
 ## How it works
