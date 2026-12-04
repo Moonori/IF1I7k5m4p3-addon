@@ -182,6 +182,23 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
 }
 
 /**
+ * Number repeat feeds of the same logical channel in display order:
+ * `Sky Sports F1`, `Sky Sports F1 #2`, `Sky Sports F1 #3`, ...
+ * Returns new stream objects and leaves the input untouched.
+ */
+export function numberDuplicateStreams(streams) {
+  const counts = new Map();
+  return streams.map((stream) => {
+    const key = channelKey(stream.name);
+    const occurrence = (counts.get(key) ?? 0) + 1;
+    counts.set(key, occurrence);
+    return occurrence === 1
+      ? { ...stream }
+      : { ...stream, name: `${stream.name} #${occurrence}` };
+  });
+}
+
+/**
  * Non-playable "status" row shown at the top of every stream list.
  *
  * `externalUrl` tells Stremio to open the link in a browser instead of trying to

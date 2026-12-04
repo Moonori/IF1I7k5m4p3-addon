@@ -60,6 +60,8 @@ or the uncapped All Sources list, depending on the catalog item you open.
 Each real stream sends only `name` (the cleaned channel) and `description`
 (language · quality · LIVE/schedule · guide), never `title` — Stremio aliases
 `title` to `description`, and sending both makes it drop the whole list.
+When a channel has multiple feeds in the same list, the first keeps its clean
+name and the backups are numbered `#2`, `#3`, ... in display order.
 
 Streams point directly at the portal: the addon never relays video bytes, so
 playback does not consume the addon host's bandwidth. The trade-off is that the

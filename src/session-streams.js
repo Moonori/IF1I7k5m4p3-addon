@@ -11,7 +11,9 @@ import {
   qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
-import { buildStream, channelKey, buildStatusStream } from './format.js';
+import {
+  buildStream, channelKey, buildStatusStream, numberDuplicateStreams,
+} from './format.js';
 
 const PROBE_CONCURRENCY = 12;
 const EPG_CONCURRENCY = 6;
@@ -146,11 +148,12 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
   const picked = allSources ? chosen : pickDiverseFeeds(chosen, cfg, rank);
 
   // Streams point straight at the portal: the addon never relays video bytes.
-  return picked.map((f) => buildStream(f, {
+  const streams = picked.map((f) => buildStream(f, {
     url: f.url,
     live,
     session,
   }));
+  return numberDuplicateStreams(streams);
 }
 
 /**
