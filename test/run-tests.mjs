@@ -623,14 +623,38 @@ await test('secret: F1_SECRET_FILE cannot escape the working directory', () => {
 });
 
 // ── unit: stream formatting ──
-await test('buildStream: channel name + detail line, never title/hints', () => {
+await test('buildStream: channel name + detail line, TS marked notWebReady', () => {
   const s = buildStream(
     { name: 'EN: Sky Sports F1 HD', quality: 'FHD', english: true, score: 2 },
     { url: 'http://example/a.ts', live: true },
   );
-  assert.deepEqual(Object.keys(s).sort(), ['description', 'name', 'url']);
+  assert.deepEqual(Object.keys(s).sort(), ['behaviorHints', 'description', 'name', 'url']);
   assert.equal(s.name, 'Sky Sports F1');
   assert.equal(s.description, 'English · 1080p · LIVE · EPG ✓');
+  assert.deepEqual(s.behaviorHints, { notWebReady: true });
+  assert.equal(s.title, undefined, 'title must not be sent');
+});
+await test('buildStream: auto and Xtream TS feeds play through HLS', () => {
+  const auto = buildStream(
+    { name: 'Sky Sports F1', source: 'Auto' },
+    { url: 'http://portal/live/u/p/1.ts', live: true },
+  );
+  assert.equal(auto.url, 'http://portal/live/u/p/1.m3u8');
+  const xtream = buildStream(
+    { name: 'Sky Sports F1', source: 'Xtream' },
+    { url: 'http://portal/live/u/p/2.ts', live: true },
+  );
+  assert.equal(xtream.url, 'http://portal/live/u/p/2.m3u8');
+  const existingHls = buildStream(
+    { name: 'Sky Sports F1', source: 'Auto' },
+    { url: 'http://portal/live/u/p/3.m3u8', live: true },
+  );
+  assert.equal(existingHls.url, 'http://portal/live/u/p/3.m3u8');
+  const m3u = buildStream(
+    { name: 'Sky Sports F1', source: 'M3U' },
+    { url: 'http://example/sky.ts', live: true },
+  );
+  assert.equal(m3u.url, 'http://example/sky.ts', 'user M3U URLs must not be rewritten');
 });
 await test('buildStream: upcoming start time and ended fallback', () => {
   const start = new Date(Date.now() + 20 * 60000);
@@ -839,6 +863,8 @@ await test('grand prix: IDs and metas distinguish plain from all sources', async
   const tvFull = gp.grandPrixMeta(group, 'tv', false, 'logo.png', now, true);
   assert.ok(tvFull.videos[0].id.startsWith('f1es600057451:epg:'));
   assert.equal(tvFull.behaviorHints.hasScheduledVideos, true);
+  assert.equal(tvFull.behaviorHints.isLive, true,
+    'a TV channel stays live even when its programme is upcoming');
 });
 
 // ── helpers ──
@@ -1038,7 +1064,8 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     // Real feeds follow the status row.
     const real = str.streams[1];
     assert.ok(real, 'expected a real feed after the status row');
-    assert.equal(real.behaviorHints, undefined, 'stream hints should be reverted');
+    assert.deepEqual(real.behaviorHints, { notWebReady: true },
+      'HTTP MPEG-TS streams must not use Stremio\'s web-ready playback path');
     assert.equal(real.title, undefined, 'title must not be sent: Stremio aliases it to description');
     assert.ok(real.description, 'description should carry the detail line');
     assert.ok(!real.description.includes('via '), 'source host should not be shown');
@@ -1129,6 +1156,12 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
       res.end(JSON.stringify({ user_info: { auth: 1, status: 'Active', username: 'u', max_connections: '1' } }));
       return;
     }
+    const hls = /^(\/live\/u\/p\/\d+)\.m3u8$/.exec(u.pathname);
+    if (hls) {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end(`#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n${hls[1]}.ts\n`);
+      return;
+    }
     if (/^\/live\/u\/p\/\d+\.ts$/.test(u.pathname)) {
       res.setHeader('content-type', 'video/mp2t');
       res.end(tsBytes());
@@ -1192,11 +1225,18 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     const firstReal = str.streams.find((s) => s.url && s.url.startsWith('http://127.0.0.1:'));
     assert.ok(firstReal, 'no direct stream URL found');
     assert.ok(firstReal.url.includes('/live/u/p/'), `unexpected stream URL: ${firstReal.url}`);
+    assert.ok(firstReal.url.endsWith('.m3u8'), `auto feeds should play through HLS: ${firstReal.url}`);
 
     const direct = await fetch(firstReal.url);
     assert.equal(direct.status, 200);
-    const body = Buffer.from(await direct.arrayBuffer());
-    assert.equal(body[0], 0x47, 'stream should serve MPEG-TS bytes directly');
+    const playlist = await direct.text();
+    assert.ok(playlist.includes('#EXTM3U'), 'HLS URL should serve a playlist');
+    const segment = playlist.split(/\r?\n/).find((line) => line && !line.startsWith('#'));
+    assert.ok(segment, 'playlist should contain a segment');
+    const directSegment = await fetch(new URL(segment, firstReal.url));
+    assert.equal(directSegment.status, 200);
+    const body = Buffer.from(await directSegment.arrayBuffer());
+    assert.equal(body[0], 0x47, 'HLS segment should serve MPEG-TS bytes directly');
   } finally {
     child.kill();
     await new Promise((r) => fixtureServer.close(r));

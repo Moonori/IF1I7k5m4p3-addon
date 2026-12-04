@@ -1,9 +1,9 @@
 // Stream presentation helpers.
 //
 // Stremio renders `name` as the bold first line and `description` as the
-// smaller second line. We keep the stream object deliberately minimal: name,
-// description and url. No behaviorHints, and no `title` (Stremio aliases it to
-// `description`, so sending both breaks its parser).
+// smaller second line. Streams carry name, description, url and the
+// `notWebReady` hint required for live HTTP feeds. Never send `title` (Stremio
+// aliases it to `description`, so sending both breaks its parser).
 
 import { tagsOf } from './matching.js';
 
@@ -174,10 +174,21 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
   if (feed.score >= 1) bits.push('EPG ✓');
   if (feed.alive === false) bits.push('unverified');
 
+  // Xtream's raw .ts endpoint stalls Stremio's live player after a short
+  // buffer; its HLS twin plays continuously. Probes still use the .ts URL,
+  // and user M3U links are never rewritten.
+  const playbackUrl = (feed.source === 'Auto' || feed.source === 'Xtream')
+    && typeof url === 'string'
+    ? url.replace(/\.ts(?=\?|$)/i, '.m3u8')
+    : url;
+
   return {
     name,
     description: bits.join(' · '),
-    url,
+    url: playbackUrl,
+    // These are live HTTP feeds (HLS/MPEG-TS), not MP4/web-ready files.
+    // Stremio must use its streaming-player path, not the web player's.
+    behaviorHints: { notWebReady: true },
   };
 }
 

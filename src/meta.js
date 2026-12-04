@@ -2,10 +2,8 @@
 // old session IDs, and the Grand Prix layer all build on this field set.
 
 export function sessionMeta(s, type = 'tv', full = false, logo = '') {
-  const now = Date.now();
   const startIso = s.start.toISOString();
   const endIso = s.end.toISOString();
-  const isLive = s.start.getTime() <= now && s.end.getTime() >= now;
   const meta = {
     id: s.id,
     type,
@@ -27,7 +25,9 @@ export function sessionMeta(s, type = 'tv', full = false, logo = '') {
   };
   if (type === 'tv') {
     meta.behaviorHints = {
-      isLive,
+      // A TV item is a live channel even when the listed programme is
+      // upcoming or has ended. Stremio must not treat it as a VOD programme.
+      isLive: true,
       hasScheduledVideos: true,
     };
     if (full) {

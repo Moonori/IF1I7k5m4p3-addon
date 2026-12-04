@@ -54,14 +54,17 @@ addon works in clients that only understand one of the two content types.
 4. Results are cached on disk and refreshed in the background. Client stream
    requests are answered cache-only, so a scan never blocks playback.
 
-The stream list starts with a non-playable info row showing
-`Found N · Alive N · Refreshed N min ago`, followed by the curated plain list
-or the uncapped All Sources list, depending on the catalog item you open.
-Each real stream sends only `name` (the cleaned channel) and `description`
-(language · quality · LIVE/schedule · guide), never `title` — Stremio aliases
-`title` to `description`, and sending both makes it drop the whole list.
+The stream list starts with a non-playable info row showing stream counts and
+the next refresh time, followed by the curated plain list or the uncapped All
+Sources list, depending on the catalog item you open. Each real stream sends
+`name` (the cleaned channel), `description` (language · quality · LIVE/schedule
+· guide), and `behaviorHints.notWebReady` so Stremio uses its streaming-player
+path. It never sends `title` — Stremio aliases `title` to `description`, and
+sending both makes it drop the whole list. Auto-discovered and Xtream feeds use
+the portal's HLS (`.m3u8`) URL for playback; user M3U URLs are left unchanged.
 Every playable feed is prefixed `1.`, `2.`, through `N.` in display order, so
-rows stay distinguishable even when they share a channel name.
+rows stay distinguishable even when they share a channel name. TV metas are
+marked as live channels with scheduled programme data.
 
 Streams point directly at the portal: the addon never relays video bytes, so
 playback does not consume the addon host's bandwidth. The trade-off is that the
