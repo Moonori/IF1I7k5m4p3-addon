@@ -69,6 +69,9 @@ export function groupSessionsByGrandPrix(sessions, now = Date.now()) {
  * @returns {string}
  */
 export function grandPrixId(group, allSources = false) {
+  if (group?.eventId == null || group.eventId === '') {
+    throw new Error('Grand Prix group is missing an eventId');
+  }
   return `f1es${group.eventId}${allSources ? '-all' : ''}`;
 }
 

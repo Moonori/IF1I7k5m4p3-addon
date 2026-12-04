@@ -40,6 +40,12 @@ function epgCached(key, loader) {
  * The list starts with one non-playable status row (see `buildStatusStream`).
  * Stremio opens its `externalUrl` in a browser, so it acts as a clickable
  * TorBox referral that also reports the live harvest counters.
+ *
+ * @param {object} cfg
+ * @param {object} session
+ * @param {{fast?: boolean, allSources?: boolean}} [options] `allSources`
+ *   builds the auto-discovery-only superset without the `maxStreams` cap.
+ * @returns {Promise<object[]>}
  */
 export async function findSessionStreams(cfg, session, options = {}) {
   const streams = await findRealSessionStreams(cfg, session, options);
@@ -115,10 +121,10 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
   // Prefer feeds that answered; if every probe failed, still return candidates.
   // All Sources is a superset: keep verified and unverified feeds, but never a
   // feed the harvester confirmed dead, even when it is the only one left.
-  const anyAlive = chosen.some((c) => c.alive === true);
   if (allSources) {
     chosen = chosen.filter((c) => c.alive !== false);
   } else {
+    const anyAlive = chosen.some((c) => c.alive === true);
     if (anyAlive) chosen = chosen.filter((c) => c.alive !== false);
     if (!chosen.length) chosen = candidates;
   }

@@ -464,15 +464,12 @@ async function streamHandler(c, cfg) {
   const id = pathParam(c, 'id').replace(/:epg:.*$/i, '');
   if (!cfg) return c.json({ streams: [] });
 
+  const parsed = parseGrandPrixId(id);
+  let allSources = parsed?.allSources ?? false;
   let s = await findSession(id);
-  let allSources = false;
-  if (!s) {
-    const parsed = parseGrandPrixId(id);
-    const group = parsed ? await findGrandPrix(parsed.eventId) : null;
-    if (group) {
-      s = group.primary;
-      allSources = parsed.allSources;
-    }
+  if (!s && parsed) {
+    const group = await findGrandPrix(parsed.eventId);
+    if (group) s = group.primary;
   }
   if (!s) {
     // The schedule can roll over between the catalog and the stream request
@@ -508,16 +505,22 @@ async function streamHandler(c, cfg) {
   return c.json({ streams: feeds }, 200, { 'cache-control': 'no-store' });
 }
 
+// The wide schedule window shared by session and Grand Prix lookups: past 7
+// days through the next 21, so cached catalog IDs keep resolving for a while
+// after a session and for events announced well ahead.
+function scheduleLookupWindow() {
+  const now = Date.now();
+  return { from: new Date(now - 7 * 24 * 3600e3), to: new Date(now + 21 * 24 * 3600e3) };
+}
+
 async function findSession(id) {
-  const from = new Date(Date.now() - 7 * 24 * 3600e3);
-  const to = new Date(Date.now() + 21 * 24 * 3600e3);
+  const { from, to } = scheduleLookupWindow();
   const list = await sessionsInWindow(from, to);
   return list.find((s) => s.id === id) ?? null;
 }
 
 async function findGrandPrix(eventId) {
-  const from = new Date(Date.now() - 7 * 24 * 3600e3);
-  const to = new Date(Date.now() + 21 * 24 * 3600e3);
+  const { from, to } = scheduleLookupWindow();
   const list = await sessionsInWindow(from, to);
   return groupSessionsByGrandPrix(list).find((g) => String(g.eventId) === String(eventId)) ?? null;
 }

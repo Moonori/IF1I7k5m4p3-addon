@@ -2,8 +2,8 @@
 
 A Stremio addon that discovers live Formula 1 streams automatically. It scans a
 public catalog of IPTV portals, keeps the F1 channels, verifies they are alive,
-and exposes each Grand Prix as two playable catalog items: a curated stream list
-and an All Sources list with every non-dead auto-discovered feed.
+and exposes each Grand Prix as two catalog items: a curated stream list and an
+All Sources list.
 
 Works with Stremio (Desktop, Web and the Live TV section), Nuvio, and
 AIOStreams.
@@ -38,8 +38,10 @@ The bare `/manifest.json` URL works too with the default configuration.
 
 Each Grand Prix appears twice in the catalog: `Name GP` keeps the curated
 channel-diverse selection capped by `maxStreams`, and `Name GP - All Sources`
-adds every non-dead auto-discovered feed, including backups and unverified
-feeds, with no `maxStreams` cap. All Sources excludes user M3U/Xtream feeds.
+lists every non-dead auto-discovered feed that passes the same language filter
+as the plain list, including backups and unverified feeds, with no
+`maxStreams` cap. All Sources excludes user M3U/Xtream feeds and is status-only
+when no auto-discovered feed matches.
 Grand Prix items are exposed as both `movie` and `tv` with the same IDs, so the
 addon works in clients that only understand one of the two content types.
 
@@ -53,7 +55,8 @@ addon works in clients that only understand one of the two content types.
    requests are answered cache-only, so a scan never blocks playback.
 
 The stream list starts with a non-playable info row showing
-`Found N · Alive N · Refreshed N min ago`, followed by the best F1 feeds.
+`Found N · Alive N · Refreshed N min ago`, followed by the curated plain list
+or the uncapped All Sources list, depending on the catalog item you open.
 Each real stream sends only `name` (the cleaned channel) and `description`
 (language · quality · LIVE/schedule · guide), never `title` — Stremio aliases
 `title` to `description`, and sending both makes it drop the whole list.

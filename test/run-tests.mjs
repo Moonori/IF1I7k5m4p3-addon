@@ -773,10 +773,18 @@ await test('grand prix: sessions group by event with a live/next/last primary', 
   assert.equal(groups[1].primary.label, 'Qualifying');
   const abu = (at) => gp.groupSessionsByGrandPrix(sessions, at)
     .find((g) => g.eventId === '600057451');
-  assert.equal(abu(Date.parse('2026-12-06T14:00:00Z')).primary.label, 'Race',
+  assert.equal(abu(Date.parse('2026-12-04T09:45:00Z')).primary.label, 'Practice 1',
     'a live session must win over upcoming sessions');
   assert.equal(abu(Date.parse('2026-12-09T00:00:00Z')).primary.label, 'Race',
     'the most recent session must represent a finished GP');
+
+  const fallback = gp.groupSessionsByGrandPrix([
+    { ...mk(null, 'x1', 'Practice 1', 'FP1', '2026-12-04T09:30Z', '2026-12-04T10:30Z'), round: '24' },
+    { ...mk(null, 'x2', 'Race', 'Race', '2026-12-06T13:00Z', '2026-12-06T15:30Z'), round: '24' },
+  ], now);
+  assert.equal(fallback.length, 1, 'sessions without eventId must group by shortName and round');
+  assert.equal(fallback[0].eventId, null);
+  assert.equal(fallback[0].sessions.length, 2);
 });
 
 await test('grand prix: IDs and metas distinguish plain from all sources', async () => {
@@ -794,6 +802,7 @@ await test('grand prix: IDs and metas distinguish plain from all sources', async
   assert.deepEqual(gp.parseGrandPrixId('f1es600057451-all'), { eventId: '600057451', allSources: true });
   assert.deepEqual(gp.parseGrandPrixId('f1es600057451'), { eventId: '600057451', allSources: false });
   assert.equal(gp.parseGrandPrixId('not-a-gp'), null);
+  assert.throws(() => gp.grandPrixId({ eventId: null }), /eventId/);
 
   const plain = gp.grandPrixMeta(group, 'movie', false, 'logo.png', now);
   const all = gp.grandPrixMeta(group, 'movie', true, 'logo.png', now);
@@ -923,6 +932,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
       'F1 Sessions must no longer emit per-session items');
     assert.equal(gp.id, 'f1es600057451');
     assert.equal(gpAll.id, 'f1es600057451-all');
+    assert.match(gpAll.description, /All auto-discovered sources, including backups and unverified feeds\./);
     assert.equal(gp.type, 'movie');
     assert.ok(gp.videos === undefined);
 
@@ -944,6 +954,8 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     const qualNames = qual.metas.map((m) => m.name);
     assert.ok(qualNames.includes('Abu Dhabi GP'), 'session-word search must find the plain GP');
     assert.ok(qualNames.includes('Abu Dhabi GP - All Sources'), 'session-word search must find the all-sources GP');
+    const noMatch = await (await fetch(`${base}/catalog/movie/f1.json?search=zzzz`)).json();
+    assert.equal(noMatch.metas.length, 0);
 
     const meta = await (await fetch(`${base}/meta/movie/${gp.id}.json`)).json();
     assert.equal(meta.meta.id, gp.id);
@@ -956,6 +968,11 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(tvMeta.meta.behaviorHints.defaultVideoId, undefined);
     const allMeta = await (await fetch(`${base}/meta/movie/${gpAll.id}.json`)).json();
     assert.equal(allMeta.meta.name, 'Abu Dhabi GP - All Sources');
+
+    const tvAllMeta = await (await fetch(`${base}/meta/tv/${gpAll.id}.json`)).json();
+    assert.equal(tvAllMeta.meta.videos[0].id, `${gpAll.id}:epg:${tvAllMeta.meta.videos[0].startTime}`);
+    assert.equal(tvAllMeta.meta.videos[0].title, 'Abu Dhabi GP - All Sources');
+    assert.match(tvAllMeta.meta.videos[0].overview, /Abu Dhabi Grand Prix/);
 
     const movieMeta = await (await fetch(`${base}/meta/movie/${gp.id}.json`)).json();
     assert.equal(movieMeta.meta.type, 'movie');
@@ -1039,6 +1056,12 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     const allStr = await (await fetch(`${base}/stream/movie/${gpAll.id}.json`)).json();
     assert.equal(allStr.streams.length, 1, 'All Sources must ignore M3U feeds');
     assert.match(allStr.streams[0].description, /Showing 0\b/);
+
+    // A stale or out-of-window `-all` id still must not include M3U/Xtream
+    // feeds: the variant comes from the id, not from a successful GP lookup.
+    const staleAll = await (await fetch(`${base}/stream/movie/f1es999999999-all.json`)).json();
+    assert.equal(staleAll.streams.length, 1, 'out-of-window All Sources must stay status-only');
+    assert.match(staleAll.streams[0].description, /Showing 0\b/);
 
     // Old session IDs must keep working for clients holding a cached catalog.
     const debug = await (await fetch(`http://127.0.0.1:${PORT}/debug`)).json();
