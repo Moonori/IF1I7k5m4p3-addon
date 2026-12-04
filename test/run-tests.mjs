@@ -750,6 +750,65 @@ await test('ESPN scoreboard → sessions with per-session times', () => {
   assert.equal(out[1].broadcasts[0], 'Apple TV');
 });
 
+// ── unit: Grand Prix grouping, IDs and metas ──
+await test('grand prix: sessions group by event with a live/next/last primary', async () => {
+  const gp = await import('../src/grand-prix.js');
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const mk = (eventId, id, label, type, start, end) => ({
+    eventId, id, label, type,
+    shortName: 'Abu Dhabi GP', raceName: 'Abu Dhabi Grand Prix',
+    circuit: 'Yas Marina Circuit', country: 'United Arab Emirates',
+    start: new Date(start), end: new Date(end),
+  });
+  const sessions = [
+    mk('600057451', 'f1es401839143', 'Practice 1', 'FP1', '2026-12-04T09:30Z', '2026-12-04T10:30Z'),
+    mk('600057451', 'f1es401839144', 'Practice 2', 'FP2', '2026-12-04T13:00Z', '2026-12-04T14:00Z'),
+    mk('600057451', 'f1es401839147', 'Race', 'Race', '2026-12-06T13:00Z', '2026-12-06T15:30Z'),
+    mk('600057450', 'f1es401839141', 'Qualifying', 'Qual', '2026-12-05T18:00Z', '2026-12-05T19:00Z'),
+  ];
+  const groups = gp.groupSessionsByGrandPrix(sessions, now);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].eventId, '600057451');
+  assert.equal(groups[0].primary.label, 'Practice 2', 'next session must represent the GP');
+  assert.equal(groups[1].primary.label, 'Qualifying');
+  const abu = (at) => gp.groupSessionsByGrandPrix(sessions, at)
+    .find((g) => g.eventId === '600057451');
+  assert.equal(abu(Date.parse('2026-12-06T14:00:00Z')).primary.label, 'Race',
+    'a live session must win over upcoming sessions');
+  assert.equal(abu(Date.parse('2026-12-09T00:00:00Z')).primary.label, 'Race',
+    'the most recent session must represent a finished GP');
+});
+
+await test('grand prix: IDs and metas distinguish plain from all sources', async () => {
+  const gp = await import('../src/grand-prix.js');
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const session = {
+    eventId: '600057451', id: 'f1es401839147', label: 'Race', type: 'Race',
+    shortName: 'Abu Dhabi GP', raceName: 'Abu Dhabi Grand Prix',
+    circuit: 'Yas Marina Circuit', country: 'United Arab Emirates',
+    start: new Date('2026-12-06T13:00Z'), end: new Date('2026-12-06T15:30Z'),
+  };
+  const group = gp.groupSessionsByGrandPrix([session], now)[0];
+  assert.equal(gp.grandPrixId(group), 'f1es600057451');
+  assert.equal(gp.grandPrixId(group, true), 'f1es600057451-all');
+  assert.deepEqual(gp.parseGrandPrixId('f1es600057451-all'), { eventId: '600057451', allSources: true });
+  assert.deepEqual(gp.parseGrandPrixId('f1es600057451'), { eventId: '600057451', allSources: false });
+  assert.equal(gp.parseGrandPrixId('not-a-gp'), null);
+
+  const plain = gp.grandPrixMeta(group, 'movie', false, 'logo.png', now);
+  const all = gp.grandPrixMeta(group, 'movie', true, 'logo.png', now);
+  assert.equal(plain.id, 'f1es600057451');
+  assert.equal(plain.name, 'Abu Dhabi GP');
+  assert.equal(all.id, 'f1es600057451-all');
+  assert.equal(all.name, 'Abu Dhabi GP - All Sources');
+  assert.equal(plain.videos, undefined);
+  const tv = gp.grandPrixMeta(group, 'tv', false, 'logo.png', now);
+  assert.equal(tv.videos, undefined, 'catalog TV metas keep today\'s no-videos shape');
+  const tvFull = gp.grandPrixMeta(group, 'tv', false, 'logo.png', now, true);
+  assert.ok(tvFull.videos[0].id.startsWith('f1es600057451:epg:'));
+  assert.equal(tvFull.behaviorHints.hasScheduledVideos, true);
+});
+
 // ── helpers ──
 function tsBytes() {
   const buf = Buffer.alloc(564, 0);

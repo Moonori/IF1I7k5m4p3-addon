@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseConfig } from './config.js';
 import { sessionsInWindow } from './espn.js';
+import { sessionMeta } from './meta.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
 import { TORBOX_REFERRAL } from './format.js';
@@ -465,50 +466,6 @@ async function findSession(id) {
   const to = new Date(Date.now() + 21 * 24 * 3600e3);
   const list = await sessionsInWindow(from, to);
   return list.find((s) => s.id === id) ?? null;
-}
-
-function sessionMeta(s, type = 'tv', full = false, logo = FALLBACK_LOGO) {
-  const now = Date.now();
-  const startIso = s.start.toISOString();
-  const endIso = s.end.toISOString();
-  const isLive = s.start.getTime() <= now && s.end.getTime() >= now;
-  const meta = {
-    id: s.id,
-    type,
-    name: `${s.shortName} — ${s.label}`,
-    poster: logo,
-    // The wordmark is 16:9, so ask clients not to crop it to a 2:3 poster.
-    posterShape: type === 'tv' ? 'square' : 'landscape',
-    background: logo,
-    logo,
-    description:
-      `${s.raceName} · ${s.label}\n`
-      + `${s.circuit}${s.country ? `, ${s.country}` : ''}\n`
-      + `Starts ${startIso.replace('T', ' ').slice(0, 16)} UTC\n`
-      + `Ends ${endIso.replace('T', ' ').slice(0, 16)} UTC`
-      + (s.broadcasts.length ? `\nBroadcasters (US listing): ${s.broadcasts.join(', ')}` : ''),
-    releaseInfo: String(s.start.getUTCFullYear()),
-    runtime: `${Math.max(1, Math.round((s.end - s.start) / 3600e3))}h`,
-    genres: ['Sport', 'Motorsport'],
-  };
-  if (type === 'tv') {
-    meta.behaviorHints = {
-      isLive,
-      hasScheduledVideos: true,
-    };
-    if (full) {
-      meta.videos = [{
-        id: `${s.id}:epg:${startIso}`,
-        title: `${s.shortName} — ${s.label}`,
-        released: startIso,
-        overview: `${s.raceName} ${s.label} at ${s.circuit}`,
-        startTime: startIso,
-        endTime: endIso,
-        runtime: `${Math.max(1, Math.round((s.end - s.start) / 60e3))} min`,
-      }];
-    }
-  }
-  return meta;
 }
 
 // ── configure page ───────────────────────────────────────────────────────
