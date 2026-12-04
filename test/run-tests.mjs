@@ -912,25 +912,52 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.match(cfgPage, /rel="icon"[^>]*href="\/logo\.png"/, 'favicon should be the unified logo');
 
     const cat = await (await fetch(`${base}/catalog/movie/f1.json`)).json();
-    assert.ok(cat.metas.length > 0, 'catalog should have sessions');
-    const raceMeta = cat.metas.find((m) => m.name.includes('Abu Dhabi') && m.name.includes('Race'));
-    assert.ok(raceMeta, `expected an Abu Dhabi GP Race meta, got: ${cat.metas.map((m) => m.name).join(' | ')}`);
-    assert.equal(raceMeta.type, 'movie');
-    assert.ok(raceMeta.videos === undefined);
+    assert.ok(cat.metas.length > 0, 'catalog should have Grands Prix');
+    const gp = cat.metas.find((m) => m.name === 'Abu Dhabi GP');
+    const gpAll = cat.metas.find((m) => m.name === 'Abu Dhabi GP - All Sources');
+    assert.ok(gp, `expected Abu Dhabi GP, got: ${cat.metas.map((m) => m.name).join(' | ')}`);
+    assert.ok(gpAll, 'expected Abu Dhabi GP - All Sources');
+    assert.equal(cat.metas.filter((m) => m.name.startsWith('Abu Dhabi GP')).length, 2,
+      'one plain and one all-sources item per GP');
+    assert.ok(!cat.metas.some((m) => m.name.includes('— Practice') || m.name.includes('— Qualifying') || m.name.includes('— Race')),
+      'F1 Sessions must no longer emit per-session items');
+    assert.equal(gp.id, 'f1es600057451');
+    assert.equal(gpAll.id, 'f1es600057451-all');
+    assert.equal(gp.type, 'movie');
+    assert.ok(gp.videos === undefined);
+
+    const liveCat = await (await fetch(`${base}/catalog/movie/f1-live.json`)).json();
+    assert.ok(liveCat.metas.every((m) => !m.name.endsWith('All Sources')));
+    assert.ok(liveCat.metas.every((m) => m.name.includes(' — ')));
 
     const tvCat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();
-    const tvRace = tvCat.metas.find((m) => m.id === raceMeta.id);
+    const tvRace = tvCat.metas.find((m) => m.id === gp.id);
     assert.equal(tvRace.type, 'tv');
     assert.equal(typeof tvRace.behaviorHints.isLive, 'boolean');
     assert.equal(tvRace.behaviorHints.hasScheduledVideos, true);
+    assert.equal(tvRace.videos, undefined, 'catalog TV metas keep today\'s no-videos shape');
 
-    const meta = await (await fetch(`${base}/meta/tv/${raceMeta.id}.json`)).json();
-    assert.equal(meta.meta.id, raceMeta.id);
-    assert.ok(meta.meta.videos[0].startTime);
-    assert.ok(meta.meta.videos[0].endTime);
-    assert.equal(meta.meta.behaviorHints.defaultVideoId, undefined);
+    const srch = await (await fetch(`${base}/catalog/movie/f1.json?search=abu%20dhabi`)).json();
+    assert.deepEqual(srch.metas.map((m) => m.name).sort(),
+      ['Abu Dhabi GP', 'Abu Dhabi GP - All Sources']);
+    const qual = await (await fetch(`${base}/catalog/movie/f1.json?search=qualifying`)).json();
+    const qualNames = qual.metas.map((m) => m.name);
+    assert.ok(qualNames.includes('Abu Dhabi GP'), 'session-word search must find the plain GP');
+    assert.ok(qualNames.includes('Abu Dhabi GP - All Sources'), 'session-word search must find the all-sources GP');
 
-    const movieMeta = await (await fetch(`${base}/meta/movie/${raceMeta.id}.json`)).json();
+    const meta = await (await fetch(`${base}/meta/movie/${gp.id}.json`)).json();
+    assert.equal(meta.meta.id, gp.id);
+    assert.equal(meta.meta.name, 'Abu Dhabi GP');
+    const tvMeta = await (await fetch(`${base}/meta/tv/${gp.id}.json`)).json();
+    assert.ok(tvMeta.meta.videos[0].id.startsWith(`${gp.id}:epg:`));
+    assert.equal(tvMeta.meta.id, gp.id);
+    assert.ok(tvMeta.meta.videos[0].startTime);
+    assert.ok(tvMeta.meta.videos[0].endTime);
+    assert.equal(tvMeta.meta.behaviorHints.defaultVideoId, undefined);
+    const allMeta = await (await fetch(`${base}/meta/movie/${gpAll.id}.json`)).json();
+    assert.equal(allMeta.meta.name, 'Abu Dhabi GP - All Sources');
+
+    const movieMeta = await (await fetch(`${base}/meta/movie/${gp.id}.json`)).json();
     assert.equal(movieMeta.meta.type, 'movie');
     assert.equal(movieMeta.meta.logo, man.logo, 'meta logo should be the unified logo');
     assert.equal(movieMeta.meta.poster, man.logo, 'meta poster should be the unified logo');
@@ -952,8 +979,8 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.ok(legacyBytes.equals(wideBytes), 'legacy logo URL should serve the same image');
     assert.ok(movieMeta.meta.videos === undefined);
 
-    const str = await (await fetch(`${base}/stream/movie/${raceMeta.id}.json`)).json();
-    assert.ok(str.streams.length >= 1, `expected streams, got ${str.streams.length}; logs: ${logs()}`);
+    const str = await (await fetch(`${base}/stream/movie/${gp.id}.json`)).json();
+    assert.ok(str.streams.length >= 2, 'plain GP item keeps the M3U feed');
 
     // The first row is the non-playable status/referral stream.
     const info = str.streams[0];
@@ -981,8 +1008,10 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.ok(!names.includes('beIN SPORTS 2 AR'), 'arabic feed should be filtered in englishOnly mode');
     assert.ok(!names.includes('CNN'), 'non-F1 channel should be filtered');
 
-    const tvStr = await (await fetch(`${base}/stream/tv/${raceMeta.id}.json`)).json();
+    const tvStr = await (await fetch(`${base}/stream/tv/${gp.id}.json`)).json();
     assert.equal(tvStr.streams.length, str.streams.length, 'tv and movie streams should match');
+    const viaVideo = await (await fetch(`${base}/stream/tv/${tvMeta.meta.videos[0].id}.json`)).json();
+    assert.equal(viaVideo.streams.length, str.streams.length, 'TV video id must resolve the same GP');
 
     // A playable list counts a stream visitor; the status row alone does not.
     await wait(700);
@@ -1004,8 +1033,12 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.match(dashboard, /role="tooltip"/);
     assert.match(dashboard, /All addon visitors/);
 
-    const srch = await (await fetch(`${base}/catalog/movie/f1.json?search=abu%20dhabi`)).json();
-    assert.ok(srch.metas.every((m) => m.name.toLowerCase().includes('abu dhabi')));
+    // Old session IDs must keep working for clients holding a cached catalog.
+    const debug = await (await fetch(`http://127.0.0.1:${PORT}/debug`)).json();
+    const raceSession = debug.sessions.find((s) => s.name.includes('Abu Dhabi') && s.name.includes('Race'));
+    assert.ok(raceSession, 'debug should still list sessions');
+    const old = await (await fetch(`${base}/stream/movie/${raceSession.id}.json`)).json();
+    assert.ok(old.streams.length >= 2, 'old session IDs must still serve streams');
   } finally {
     child.kill();
     await new Promise((r) => fixtureServer.close(r));
@@ -1086,8 +1119,8 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     assert.ok(status.aliveHits >= 1, `no alive hits; status: ${JSON.stringify(status)}`);
 
     const cat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();
-    const race = cat.metas.find((m) => m.name.includes('Abu Dhabi') && m.name.includes('Race'));
-    assert.ok(race, `expected Abu Dhabi race, got ${cat.metas.map((m) => m.name).join(' | ')}`);
+    const race = cat.metas.find((m) => m.name === 'Abu Dhabi GP');
+    assert.ok(race, `expected Abu Dhabi GP, got ${cat.metas.map((m) => m.name).join(' | ')}`);
 
     const str = await (await fetch(`${base}/stream/tv/${race.id}.json`)).json();
     assert.ok(str.streams.length >= 1, `expected auto streams; logs: ${logs()}`);

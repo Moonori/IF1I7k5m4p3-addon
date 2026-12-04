@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseConfig } from './config.js';
 import { sessionsInWindow } from './espn.js';
+import { groupSessionsByGrandPrix, grandPrixMeta, parseGrandPrixId } from './grand-prix.js';
 import { sessionMeta } from './meta.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
@@ -393,40 +394,86 @@ async function catalogHandler(c, cfg, type, extra = new URLSearchParams()) {
   const now = Date.now();
   const from = new Date(now - (cfg.pastHours ?? 6) * 3600e3);
   const to = new Date(now + (cfg.aheadDays ?? 14) * 24 * 3600e3);
-  let list = await sessionsInWindow(from, to);
-
-  if (pathParam(c, 'cat') === 'f1-live') {
-    const liveUntil = now + 12 * 3600e3;
-    list = list.filter((s) => s.end.getTime() >= now && s.start.getTime() <= liveUntil);
-  }
+  const list = await sessionsInWindow(from, to);
+  const cat = pathParam(c, 'cat');
+  const logo = logoUrl(publicBase(c));
 
   // Stremio sends extras as a path segment (`/catalog/movie/f1/search=abu.json`);
   // plain query strings are accepted too.
   const search = String(extra.get('search') ?? c.req.query('search') ?? '').toLowerCase().trim();
-  if (search) {
-    list = list.filter((s) =>
-      `${s.raceName} ${s.shortName} ${s.circuit} ${s.country} ${s.label}`
-        .toLowerCase().includes(search));
+
+  // F1 Live & Upcoming stays session-based: one item per session in the next
+  // 12 hours, with the original session search fields.
+  if (cat === 'f1-live') {
+    const liveUntil = now + 12 * 3600e3;
+    let sessions = list.filter((s) => s.end.getTime() >= now && s.start.getTime() <= liveUntil);
+    if (search) {
+      sessions = sessions.filter((s) =>
+        `${s.raceName} ${s.shortName} ${s.circuit} ${s.country} ${s.label}`
+          .toLowerCase().includes(search));
+    }
+    return c.json({ metas: sessions.map((s) => sessionMeta(s, type, false, logo)) }, 200, {
+      'cache-control': 'max-age=60',
+    });
   }
 
-  return c.json({ metas: list.map((s) => sessionMeta(s, type, false, logoUrl(publicBase(c)))) }, 200, {
-    'cache-control': 'max-age=60',
-  });
+  // F1 Sessions shows one Grand Prix per race weekend, plain first and All
+  // Sources second. Groups without an ESPN event ID cannot form a valid GP ID.
+  const groups = groupSessionsByGrandPrix(list, now)
+    .filter((g) => g.eventId != null && g.eventId !== '');
+
+  // Both GP variants share one haystack: names, circuit, country and every
+  // session label, so a search for "qualifying" still finds the weekend.
+  const haystack = (g) => [
+    g.shortName, g.raceName, g.circuit, g.country,
+    ...g.sessions.map((s) => s.label),
+  ].join(' ').toLowerCase();
+  const searched = search ? groups.filter((g) => haystack(g).includes(search)) : groups;
+
+  return c.json({
+    metas: searched.flatMap((g) => [
+      grandPrixMeta(g, type, false, logo, now),
+      grandPrixMeta(g, type, true, logo, now),
+    ]),
+  }, 200, { 'cache-control': 'max-age=60' });
 }
 
 async function metaHandler(c, cfg, type) {
   if (!cfg) return c.json({ meta: null }, 404);
-  const s = await findSession(pathParam(c, 'id'));
-  if (!s) return c.json({ meta: null }, 404);
-  return c.json({ meta: sessionMeta(s, type, true, logoUrl(publicBase(c))) }, 200, { 'cache-control': 'max-age=120' });
+  const id = pathParam(c, 'id');
+  const logo = logoUrl(publicBase(c));
+
+  // Old session IDs keep their exact response. GP IDs resolve through the same
+  // wide schedule window as the stream handler.
+  const s = await findSession(id);
+  if (s) return c.json({ meta: sessionMeta(s, type, true, logo) }, 200, { 'cache-control': 'max-age=120' });
+
+  const parsed = parseGrandPrixId(id);
+  const group = parsed ? await findGrandPrix(parsed.eventId) : null;
+  if (!group) return c.json({ meta: null }, 404);
+  return c.json(
+    { meta: grandPrixMeta(group, type, parsed.allSources, logo, Date.now(), true) },
+    200,
+    { 'cache-control': 'max-age=120' },
+  );
 }
 
 async function streamHandler(c, cfg) {
   const started = Date.now();
-  const id = pathParam(c, 'id');
+  // TV videos append the scheduled start to the GP ID: `<gpId>:epg:<iso>`.
+  const id = pathParam(c, 'id').replace(/:epg:.*$/i, '');
   if (!cfg) return c.json({ streams: [] });
 
   let s = await findSession(id);
+  let allSources = false;
+  if (!s) {
+    const parsed = parseGrandPrixId(id);
+    const group = parsed ? await findGrandPrix(parsed.eventId) : null;
+    if (group) {
+      s = group.primary;
+      allSources = parsed.allSources;
+    }
+  }
   if (!s) {
     // The schedule can roll over between the catalog and the stream request
     // (or a client can hold an id from a cached catalog). The feed list does
@@ -444,7 +491,7 @@ async function streamHandler(c, cfg) {
 
   let feeds = [];
   try {
-    feeds = await findSessionStreams(cfg, s, { fast: true });
+    feeds = await findSessionStreams(cfg, s, { fast: true, allSources });
   } catch (e) {
     // Stremio expects a 200 with a streams array; an empty list degrades
     // gracefully, but the failure is logged with enough context to debug.
@@ -466,6 +513,13 @@ async function findSession(id) {
   const to = new Date(Date.now() + 21 * 24 * 3600e3);
   const list = await sessionsInWindow(from, to);
   return list.find((s) => s.id === id) ?? null;
+}
+
+async function findGrandPrix(eventId) {
+  const from = new Date(Date.now() - 7 * 24 * 3600e3);
+  const to = new Date(Date.now() + 21 * 24 * 3600e3);
+  const list = await sessionsInWindow(from, to);
+  return groupSessionsByGrandPrix(list).find((g) => String(g.eventId) === String(eventId)) ?? null;
 }
 
 // ── configure page ───────────────────────────────────────────────────────
