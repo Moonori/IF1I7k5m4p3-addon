@@ -43,6 +43,16 @@ const REGION_PREFIX =
 const QUALITY_TAIL =
   /(?:[\s\-–—|·/]*(?:\(?\b(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|H\.?264|AVC|50\s*FPS|60\s*FPS|50FPS|60FPS)\b\)?|\(\s*\d{3,4}p\s*\)))+$/i;
 
+// Trailing or mid-name audio tags such as "(ENG)" or "(English)". Region
+// codes like "(UK)"/"(US)" and lone superscript numbers are deliberately not
+// in this list: they can identify genuinely different feeds.
+const LANGUAGE_WORDS = [...new Set([
+  ...Object.values(LANG_NAMES),
+  'EN',
+  'ENG',
+])].sort((a, b) => b.length - a.length).join('|');
+const LANGUAGE_TAG = new RegExp(`\\s*\\(\\s*(?:${LANGUAGE_WORDS})\\s*\\)`, 'gi');
+
 // Words that should stay upper-case when we tidy an ALL-CAPS channel name.
 const KEEP_UPPER = new Set([
   'F1', 'F1TV', 'F2', 'F3', 'TV', 'HD', 'FHD', 'UHD', '4K', '8K', 'SD', 'HDR',
@@ -56,7 +66,12 @@ export function cleanChannelName(raw) {
   const original = String(raw ?? '').replace(/\s+/g, ' ').trim();
   if (!original) return 'Unknown channel';
   let s = original.replace(EDGE_DECOR, '');
+  // "¹⁰⁸⁰ᵖ" is a 1080p marker written with superscript characters. Remove
+  // that sequence specifically; a lone superscript digit may be a channel
+  // number and must stay.
+  s = s.replace(/¹⁰⁸⁰/g, ' ');
   s = s.replace(MODIFIER_LETTERS, '');
+  s = s.replace(/\s+/g, ' ');
   // The language is shown as a badge, so drop a leading "EN:" style tag.
   s = s.replace(/^(?:EN|ENG|ENGLISH|INGLES|INGLÉS)\s*[:|/\-–—]\s*/i, '');
   // "F1 - Sky Sports F1" -> "Sky Sports F1"; keep "F1 TV" intact.
@@ -93,6 +108,19 @@ function fixBrands(name) {
 /** Display name: clean separators, drop quality tails, tidy SHOUTING names. */
 export function displayName(raw) {
   return fixBrands(tidyCase(cleanChannelName(raw)));
+}
+
+/**
+ * Identity of a channel, independent of quality markers and language tags.
+ * Two feeds share a key when only their resolution/commentary label differs.
+ */
+export function channelKey(raw) {
+  const withoutLanguage = String(raw ?? '').replace(LANGUAGE_TAG, ' ');
+  return displayName(withoutLanguage)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
 }
 
 /** Human quality label. FHD is the IPTV term for 1080p. */
@@ -162,9 +190,11 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
  * Stremio aliases `title` to `description` and drops the whole list if both are
  * present, and hints are unnecessary here.
  */
-export function buildStatusStream(status) {
+export function buildStatusStream(status, shown = null) {
   const hits = Number(status?.hits ?? 0) || 0;
   const alive = Number(status?.aliveHits ?? 0) || 0;
+  const shownCount = shown === null || shown === undefined ? null : Number(shown);
+  const shownText = Number.isFinite(shownCount) ? ` · Showing ${shownCount}` : '';
   const refreshMinutes = Number(status?.config?.refreshMinutes ?? 5) || 5;
   const updatedAt = Number(status?.updatedAt ?? 0);
   const leftMinutes = updatedAt
@@ -178,7 +208,7 @@ export function buildStatusStream(status) {
 
   return {
     name: '📊 Stream Stats',
-    description: `Streams found ${hits} · Alive ${alive} · ${refreshText} — Tap for a TorBox Referral`,
+    description: `Streams found ${hits} · Alive ${alive}${shownText} · ${refreshText} — Tap for a TorBox Referral`,
     externalUrl: TORBOX_REFERRAL,
   };
 }

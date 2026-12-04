@@ -11,6 +11,9 @@ const FIXTURE_PORT = 45991;
 const AUTO_FIXTURE_PORT = 45992;
 const PORT = 45990;
 const AUTO_PORT = 45993;
+const DIVERSITY_FIXTURE_PORT = 45996;
+const DIVERSITY_PORT = 45997;
+const LEGACY_PORT = 45999;
 const TMP = path.join(os.tmpdir(), 'f1-addon-tests');
 fs.mkdirSync(TMP, { recursive: true });
 
@@ -27,7 +30,7 @@ function test(name, fn) {
 // ── unit: matching ──
 const {
   matchesKeywords, tagsOf, likelyEnglish, languageOf, epgScore, epgLooksLikeF1,
-  isF1Channel, channelPriority,
+  isF1Channel, channelPriority, probeStream,
 } = await import('../src/matching.js');
 const { parseM3U, parseXMLTV } = await import('../src/sources/m3u.js');
 const { encodeConfig, parseConfig } = await import('../src/config.js');
@@ -36,9 +39,11 @@ const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/cat
 const {
   extractPortals, decodeXmlEntities, isPasteSite, fetchPaste,
 } = await import('../src/catalog/reddit.js');
-const { buildStream } = await import('../src/format.js');
+const format = await import('../src/format.js');
+const { buildStream } = format;
+const { findSessionStreams } = await import('../src/session-streams.js');
 const portals = await import('../src/portals.js');
-const { encryptState, decryptState } = await import('../src/harvester.js');
+const { encryptState, decryptState, connectionLimit } = await import('../src/harvester.js');
 const { redactPath } = await import('../src/redact.js');
 const {
   visitorHash, summarise, buildSeries, changePct, utcDay, shiftDay,
@@ -67,9 +72,61 @@ await test('F1 channel filter rejects other motorsports', () => {
   assert.ok(!isF1Channel('Formula 2 Championship'));
   assert.ok(!isF1Channel('CNN International'));
 });
+await test('liveness: probeStream separates busy, dead and alive', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/busy') {
+      res.statusCode = 401;
+      res.end('busy');
+      return;
+    }
+    if (req.url === '/busy429') {
+      res.statusCode = 429;
+      res.end('busy');
+      return;
+    }
+    if (req.url === '/dead') {
+      res.statusCode = 404;
+      res.end('missing');
+      return;
+    }
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.equal((await probeStream(`${base}/busy`)).state, 'busy',
+      'HTTP 401 means the account is busy, not that the stream is dead');
+    assert.equal((await probeStream(`${base}/busy429`)).state, 'busy',
+      'HTTP 429 is also a busy account, not a dead stream');
+    assert.equal((await probeStream(`${base}/dead`)).state, 'dead');
+    assert.equal((await probeStream(`${base}/live`)).state, 'alive');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
 await test('tagsOf parses name tags', () => {
   assert.deepEqual(tagsOf('EN: Sky Sports F1 HD'), { number: null, lang: 'EN', quality: 'HD' });
   assert.deepEqual(tagsOf('beIN SPORTS 2 AR FHD'), { number: '2', lang: 'AR', quality: 'FHD' });
+});
+await test('channelKey collapses quality markers and language tags', () => {
+  const keys = [
+    'F1 TV - Race Feed',
+    'F1 TV - Race Feed ¹⁰⁸⁰ᵖ (ENG)',
+    'F1 TV - Race Feed ¹⁰⁸⁰ᵖ ʰᵉᵛᶜ (ENG)',
+    'F1TV: Race Feed 4K (English)',
+  ].map((name) => format.channelKey(name));
+  assert.deepEqual([...new Set(keys)], ['f1 tv race feed'],
+    `quality/language variants must share one channel key: ${keys.join(' | ')}`);
+  assert.notEqual(format.channelKey('F1 TV - Data Feed'), format.channelKey('F1 TV - Race Feed'));
+  assert.equal(format.channelKey('Sky Sports F1 (ENG) FHD'), format.channelKey('Sky Sports F1 FHD'),
+    'a language tag before the quality suffix must not create a duplicate');
+  assert.notEqual(format.channelKey('Sky Sports F1 (UK)'), format.channelKey('Sky Sports F1 (US)'),
+    'region feeds must stay distinct');
+  assert.notEqual(format.channelKey('Sky Sports F1 ²'), format.channelKey('Sky Sports F1 ³'),
+    'standalone numeric variants must stay distinct');
+  assert.ok(!format.displayName('F1 TV: Race Channel ¹⁰⁸⁰ᵖ (ENG)').includes('  '),
+    'removing quality modifiers must not leave double spaces');
 });
 await test('likelyEnglish: explicit tags and broadcasters', () => {
   assert.ok(likelyEnglish('EN: Sky Sports F1 HD'));
@@ -381,14 +438,14 @@ await test('analytics renderer: footer aligns first baselines and groups metadat
   assert.doesNotMatch(footerRule, /justify-content:\s*space-between/);
   assert.match(navRule, /margin-left:\s*auto/);
 });
-await test('release: package metadata and server agree on v0.6.1', () => {
+await test('release: package metadata and server agree on v0.6.2', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
   const server = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
-  assert.equal(pkg.version, '0.6.1');
-  assert.equal(lock.version, '0.6.1');
-  assert.equal(lock.packages[''].version, '0.6.1');
-  assert.match(server, /const VERSION = '0\.6\.1';/);
+  assert.equal(pkg.version, '0.6.2');
+  assert.equal(lock.version, '0.6.2');
+  assert.equal(lock.packages[''].version, '0.6.2');
+  assert.match(server, /const VERSION = '0\.6\.2';/);
 });
 
 // ── unit: catalog parsing ──
@@ -644,6 +701,13 @@ await test('portals: verifyPortal and shortEpg parse player_api', async () => {
 });
 
 // ── unit: harvest state at rest ──
+await test('harvest state: max_connections parsing treats 0 as unlimited', () => {
+  assert.equal(connectionLimit({ maxConnections: '1' }), 1);
+  assert.equal(connectionLimit({ maxConnections: '0' }), 0);
+  assert.equal(connectionLimit({ maxConnections: '4' }), 4);
+  assert.equal(connectionLimit({}), 1);
+  assert.equal(connectionLimit({ maxConnections: 'n/a' }), 1);
+});
 await test('harvest state: encrypted at rest, decrypts, detects tampering', () => {
   const state = {
     portals: [{ url: 'http://p', username: 'u', password: 'hunter2', alive: true }],
@@ -840,7 +904,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(info.behaviorHints, undefined, 'status stream must not send hints');
     assert.equal(info.externalUrl, 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd',
       'status stream should open the TorBox referral in a browser');
-    assert.match(info.description, /^Streams found 0 · Alive 0 · Next refresh pending/,
+    assert.match(info.description, /^Streams found 0 · Alive 0 · Showing \d+ · Next refresh pending/,
       `a clean M3U-only fixture has no harvest counters; actual: ${info.description}`);
     assert.match(info.description, / — Tap for a TorBox Referral$/,
       'status stream invites the TorBox referral tap');
@@ -885,7 +949,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.ok(srch.metas.every((m) => m.name.toLowerCase().includes('abu dhabi')));
   } finally {
     child.kill();
-    fixtureServer.close();
+    await new Promise((r) => fixtureServer.close(r));
   }
 });
 
@@ -973,6 +1037,8 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     assert.equal(statusStream.name, '📊 Stream Stats');
     assert.ok(statusStream.externalUrl?.includes('torbox.app/subscription?referral='),
       'status stream should link to the TorBox referral');
+    assert.match(statusStream.description, new RegExp(`Showing ${str.streams.length - 1}\\b`),
+      `status row must state how many streams are shown: ${statusStream.description}`);
     const names = str.streams.map((s) => s.name).join(' | ');
     assert.ok(names.includes('Sky Sports F1'), `English feed missing: ${names}`);
     assert.ok(!names.includes('beIN SPORTS 2'), 'Arabic feed should be filtered');
@@ -988,7 +1054,259 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     assert.equal(body[0], 0x47, 'stream should serve MPEG-TS bytes directly');
   } finally {
     child.kill();
-    fixtureServer.close();
+    await new Promise((r) => fixtureServer.close(r));
+  }
+});
+
+// ── end-to-end: user feeds on a busy single-slot portal ──
+await test('liveness: a busy user portal is unknown, not dead', async () => {
+  const fixture = http.createServer((req, res) => {
+    if (req.url === '/list.m3u') {
+      res.setHeader('content-type', 'audio/x-mpegurl');
+      res.end([
+        '#EXTM3U',
+        '#EXTINF:-1 group-title="Sports",EN: Sky Sports F1 HD',
+        `http://127.0.0.1:${fixture.address().port}/busy.ts`,
+      ].join('\n'));
+      return;
+    }
+    // The user's max_connections=1 account is already playing elsewhere.
+    res.statusCode = 401;
+    res.end('busy');
+  });
+  await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
+  try {
+    const port = fixture.address().port;
+    const session = {
+      shortName: 'Abu Dhabi Grand Prix',
+      raceName: 'Abu Dhabi Grand Prix',
+      circuit: 'Yas Marina Circuit',
+      label: 'Race',
+      type: 'Race',
+      start: new Date(Date.now() - 3600e3),
+      end: new Date(Date.now() + 3600e3),
+    };
+    const streams = await findSessionStreams({
+      autoDiscover: false,
+      m3uUrl: `http://127.0.0.1:${port}/list.m3u`,
+      englishOnly: true,
+      probe: true,
+      epg: false,
+      maxStreams: 20,
+    }, session, { fast: false });
+    const real = streams.filter((s) => s.url);
+    assert.equal(real.length, 1, `busy feed should still be offered: ${JSON.stringify(streams)}`);
+    assert.ok(!real[0].description.includes('unverified'),
+      `a busy 401 is unknown, not dead: ${real[0].description}`);
+  } finally {
+    await new Promise((r) => fixture.close(r));
+  }
+});
+
+// ── non-fast requests must not re-probe harvested auto feeds ──
+await test('non-fast requests leave harvested auto feeds alone', async () => {
+  let autoProbes = 0;
+  const fixture = http.createServer((req, res) => {
+    autoProbes += 1;
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
+  });
+  await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
+  const port = fixture.address().port;
+  const harvestFile = path.join(TMP, 'harvest-nonfast-auto.json');
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 2,
+    updatedAt: Date.now(),
+    stats: { hitsAlive: 0, hitsFound: 1 },
+    portals: [],
+    hits: [{
+      id: 'auto-nonfast',
+      name: 'EN: Sky Sports F1 HD',
+      url: `http://127.0.0.1:${port}/auto.ts`,
+      source: 'auto',
+      alive: null,
+      lang: 'en',
+      quality: 'HD',
+      priority: 100,
+      portal: {
+        url: `http://127.0.0.1:${port}`,
+        username: 'u',
+        password: 'p',
+        maxConnections: '1',
+      },
+      streamId: 1,
+    }],
+  }), 'utf8');
+
+  const script = `
+    import { findSessionStreams } from ${JSON.stringify(pathToFileURL(path.join(process.cwd(), 'src', 'session-streams.js')).href)};
+    const session = {
+      shortName: 'Abu Dhabi Grand Prix',
+      raceName: 'Abu Dhabi Grand Prix',
+      circuit: 'Yas Marina Circuit',
+      label: 'Race',
+      type: 'Race',
+      start: new Date(Date.now() - 3600e3),
+      end: new Date(Date.now() + 3600e3),
+    };
+    const streams = await findSessionStreams({
+      autoDiscover: true,
+      englishOnly: true,
+      probe: true,
+      epg: false,
+      maxStreams: 20,
+      firstRunWaitMs: 50,
+    }, session, { fast: false });
+    process.stdout.write(JSON.stringify(streams));
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, F1_HARVEST_FILE: harvestFile, F1_REFRESH_MS: '600000' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  try {
+    const code = await new Promise((resolve) => child.on('exit', resolve));
+    assert.equal(code, 0, `child failed: ${stderr}`);
+    assert.equal(autoProbes, 0,
+      'a non-fast request must not re-probe auto feeds left unknown by the harvester');
+    const streams = JSON.parse(stdout);
+    assert.ok(streams.some((s) => s.url), `expected the cached auto feed: ${stdout}`);
+  } finally {
+    child.kill();
+    await new Promise((r) => fixture.close(r));
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+  }
+});
+
+// ── end-to-end: old harvest cache must not poison the next scan ──
+await test('harvest state: legacy alive flags are discarded on load', async () => {
+  const harvestFile = path.join(TMP, 'harvest-legacy-state.json');
+  fs.writeFileSync(harvestFile, encryptState({
+    version: 1,
+    updatedAt: Date.now(),
+    hits: [
+      { id: 'old-alive', name: 'F1 TV - Race Feed', url: 'http://127.0.0.1:1/live/u/p/1.ts', alive: true },
+      { id: 'old-busy', name: 'Sky Sports F1', url: 'http://127.0.0.1:1/live/u/p/2.ts', alive: false },
+    ],
+    stats: { hitsAlive: 1, hitsFound: 2, channelsScanned: 2 },
+    portals: [],
+  }), 'utf8');
+  const { child, logs } = spawnServer({
+    PORT: String(LEGACY_PORT),
+    F1_AUTO_START: '0',
+    F1_HARVEST_FILE: harvestFile,
+  });
+  try {
+    const status = await waitForStatus(
+      `http://127.0.0.1:${LEGACY_PORT}`,
+      (s) => s.hits === 2,
+      10000,
+    );
+    assert.equal(status.aliveHits, 0,
+      `old alive/401 flags must not be trusted: ${logs()}`);
+    assert.equal(status.stats.hitsAlive, 0,
+      `migrated stats must not keep the old alive count: ${JSON.stringify(status.stats)}`);
+  } finally {
+    child.kill();
+  }
+});
+
+// ── end-to-end: single-slot portal accounts stay playable ──
+await test('auto discovery: single-slot portals are probed once and keep channel variety', async () => {
+  const liveStreams = [
+    { stream_id: 1, name: 'EN: Sky Sports F1 4K', stream_icon: '', category_id: '1', epg_channel_id: 'skyf1', container_extension: 'ts' },
+    { stream_id: 2, name: 'F1 TV - Race Feed', stream_icon: '', category_id: '1', epg_channel_id: 'f1race', container_extension: 'ts' },
+    { stream_id: 3, name: 'F1 TV - Data Feed', stream_icon: '', category_id: '1', epg_channel_id: 'f1data', container_extension: 'ts' },
+    { stream_id: 4, name: 'F1 TV - Race Feed ¹⁰⁸⁰ᵖ (ENG)', stream_icon: '', category_id: '1', epg_channel_id: 'f1race', container_extension: 'ts' },
+    { stream_id: 5, name: 'F1 TV - Race Feed ¹⁰⁸⁰ᵖ ʰᵉᵛᶜ (ENG)', stream_icon: '', category_id: '1', epg_channel_id: 'f1race', container_extension: 'ts' },
+  ];
+  const liveCounts = new Map();
+  // Alpha is already streaming to someone else, so its single slot answers
+  // 401. Beta is free. Both accounts carry the same three channels: the list
+  // must cover all three channels, not repeat one channel as six backups.
+  const busyAccount = 'alpha';
+  const fixtureServer = http.createServer((req, res) => {
+    const u = new URL(req.url, `http://127.0.0.1:${DIVERSITY_FIXTURE_PORT}`);
+    if (u.pathname === '/player_api.php') {
+      const action = u.searchParams.get('action');
+      const user = u.searchParams.get('username') || '';
+      res.setHeader('content-type', 'application/json');
+      if (action === 'get_live_streams') { res.end(JSON.stringify(liveStreams)); return; }
+      res.end(JSON.stringify({
+        user_info: { auth: 1, status: 'Active', username: user, max_connections: '1' },
+      }));
+      return;
+    }
+    const live = /^\/live\/([^/]+)\/([^/]+)\/(\d+)\.ts$/.exec(u.pathname);
+    if (live) {
+      liveCounts.set(live[1], (liveCounts.get(live[1]) || 0) + 1);
+      if (live[1] === busyAccount) {
+        res.statusCode = 401;
+        res.end('busy');
+        return;
+      }
+      res.setHeader('content-type', 'video/mp2t');
+      res.end(tsBytes());
+      return;
+    }
+    res.statusCode = 404;
+    res.end('nope');
+  });
+  await new Promise((r) => fixtureServer.listen(DIVERSITY_FIXTURE_PORT, '127.0.0.1', r));
+
+  const catalogFile = path.join(TMP, 'catalog-diversity.json');
+  const harvestFile = path.join(TMP, 'harvest-diversity.json');
+  fs.writeFileSync(catalogFile, JSON.stringify([
+    { url: `http://127.0.0.1:${DIVERSITY_FIXTURE_PORT}`, username: 'alpha', password: 'p' },
+    { url: `http://127.0.0.1:${DIVERSITY_FIXTURE_PORT}`, username: 'beta', password: 'p' },
+  ]), 'utf8');
+  try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+
+  const { child, logs } = spawnServer({
+    PORT: String(DIVERSITY_PORT),
+    F1_CATALOG_FILE: catalogFile,
+    F1_HARVEST_FILE: harvestFile,
+    F1_TARGET_PORTALS: '2',
+    F1_MAX_VERIFY: '4',
+    F1_MAX_PER_PORTAL: '10',
+    F1_REFRESH_MS: '600000',
+    F1_AUTO_START: '1',
+  });
+  try {
+    const base = `http://127.0.0.1:${DIVERSITY_PORT}`;
+    const harvest = await waitForStatus(base, (s) => s.hits >= 6, 30000);
+
+    // A max_connections=1 account must not receive a probe for every feed.
+    assert.ok((liveCounts.get('alpha') || 0) <= 1,
+      `alpha was probed ${liveCounts.get('alpha') || 0} times; logs: ${logs()}`);
+    assert.ok((liveCounts.get('beta') || 0) <= 1,
+      `beta was probed ${liveCounts.get('beta') || 0} times; logs: ${logs()}`);
+    // One verified feed per single-slot account. The rest of its line-up was
+    // not probed, so it must not be counted as alive.
+    assert.equal(harvest.aliveHits, 1,
+      `single-slot probes should verify exactly one feed, got ${harvest.aliveHits}`);
+
+    const str = await (await fetch(`${base}/stream/movie/f1es401839147.json`)).json();
+    const real = str.streams.filter((s) => s.url);
+    const accounts = real.map((s) => new URL(s.url).pathname.split('/')[2]);
+    const channels = real.map((s) => format.channelKey(s.name));
+    assert.equal(real.length, 3, `expected one entry per channel, got: ${real.map((s) => s.name).join(' | ')}`);
+    assert.deepEqual([...channels].sort(), ['f1 tv data feed', 'f1 tv race feed', 'sky sports f1'],
+      `expected exactly three logical channels, got: ${real.map((s) => s.name).join(' | ')}`);
+    assert.ok(new Set(accounts).size >= 2, `all feeds came from one account: ${accounts.join(', ')}`);
+    assert.ok(accounts.filter((a) => a === 'alpha').length <= 1,
+      `busy account occupies more than one entry: ${accounts.join(', ')}`);
+    assert.equal(accounts[0], 'beta', `healthy account must rank first: ${accounts.join(', ')}`);
+    assert.ok(accounts.includes('alpha'), 'busy account should still contribute a channel');
+    assert.match(str.streams[0].description, new RegExp(`Showing ${real.length}\\b`),
+      `status row must state how many streams are shown: ${str.streams[0].description}`);
+  } finally {
+    child.kill();
+    await new Promise((r) => fixtureServer.close(r));
   }
 });
 
@@ -1088,7 +1406,7 @@ await test('end-to-end: analytics is token-gated and /debug is redacted', async 
 
     // With no token configured the whole surface is disabled, like /admin.
     second = spawnServer({
-      PORT: '45995',
+      PORT: '45998',
       F1_AUTO_START: '0',
       F1_ANALYTICS: '1',
       F1_ANALYTICS_TOKEN: '',
@@ -1096,11 +1414,11 @@ await test('end-to-end: analytics is token-gated and /debug is redacted', async 
     }).child;
     let up2 = false;
     for (let i = 0; i < 60 && !up2; i++) {
-      try { up2 = (await fetch('http://127.0.0.1:45995/status')).ok; } catch { /* not yet */ }
+      try { up2 = (await fetch('http://127.0.0.1:45998/status')).ok; } catch { /* not yet */ }
       if (!up2) await wait(200);
     }
     assert.ok(up2, 'second server did not start');
-    const disabled = await fetch('http://127.0.0.1:45995/analytics.json?token=anything');
+    const disabled = await fetch('http://127.0.0.1:45998/analytics.json?token=anything');
     assert.equal(disabled.status, 404);
   } finally {
     child.kill();

@@ -5,13 +5,13 @@
 import { getChannels, programmesFor } from './sources/m3u.js';
 import { getLiveStreams, streamUrl, shortEpg } from './sources/xtream.js';
 import { shortEpg as portalShortEpg, normalizeUrl } from './portals.js';
-import { getHits, getAliveHits, ensureFresh, waitForHits, getStatus } from './harvester.js';
+import { getHits, ensureFresh, waitForHits, getStatus } from './harvester.js';
 import {
-  matchesKeywords, epgScore, languageOf, isAlive, mapLimited, tagsOf,
+  matchesKeywords, epgScore, languageOf, probeStream, mapLimited, tagsOf,
   qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
-import { buildStream, displayName, buildStatusStream } from './format.js';
+import { buildStream, channelKey, buildStatusStream } from './format.js';
 
 const PROBE_CONCURRENCY = 12;
 const EPG_CONCURRENCY = 6;
@@ -43,7 +43,7 @@ function epgCached(key, loader) {
  */
 export async function findSessionStreams(cfg, session, options = {}) {
   const streams = await findRealSessionStreams(cfg, session, options);
-  return [buildStatusStream(getStatus()), ...streams];
+  return [buildStatusStream(getStatus(), streams.length), ...streams];
 }
 
 /**
@@ -88,15 +88,21 @@ async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
   else chosen = candidates;
   if (!chosen.length) return [];
 
-  // 5. Liveness. Auto hits were probed during harvest; user sources are probed
-  //    here, but only when we are allowed to spend the time.
+  // 5. Liveness. Auto hits were already probed during harvest and must never
+  //    be re-probed from a request: doing so can take the account's only slot
+  //    away from a viewer. User sources are probed here when allowed to.
   if (cfg.probe && !fast) {
     const probeDeadline = Date.now() + PROBE_BUDGET_MS;
-    const needProbe = chosen.filter((c) => c.alive === undefined || c.alive === null);
+    const needProbe = chosen.filter((c) =>
+      (c.source === 'M3U' || c.source === 'Xtream')
+      && (c.alive === undefined || c.alive === null));
     if (needProbe.length) {
       const probed = await mapLimited(needProbe.slice(0, 40), PROBE_CONCURRENCY, async (c) => {
         if (Date.now() > probeDeadline) return c; // leave unknown; never block the reply
-        c.alive = await isAlive(c.url);
+        const result = await probeStream(c.url);
+        // A 401/429 is "busy", not dead: keep it unknown so a max_connections=1
+        // account is not hidden while it is already serving a viewer.
+        c.alive = result.state === 'alive' ? true : result.state === 'busy' ? null : false;
         return c;
       });
       // mapLimited mutates the same objects; nothing else to merge.
@@ -109,36 +115,85 @@ async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
   if (anyAlive) chosen = chosen.filter((c) => c.alive !== false);
   if (!chosen.length) chosen = candidates;
 
-  chosen.sort((a, b) =>
-    (b.score - a.score)
+  const aliveRank = (c) => (c.alive === true ? 2 : c.alive === false ? 0 : 1);
+  const rank = (a, b) =>
+    (aliveRank(b) - aliveRank(a))
+    || (b.score - a.score)
     || (Number(b.english) - Number(a.english))
-    || (Number(b.alive === true) - Number(a.alive === true))
     || (qualityRank(b.quality) - qualityRank(a.quality))
     || (b.priority - a.priority)
-    || a.name.localeCompare(b.name));
+    || a.name.localeCompare(b.name);
+  chosen.sort(rank);
 
-  // Many portals carry the same channel. Showing "Sky Sports F1" three times
-  // just because three portals list it makes the list noisy, so keep the best
-  // entry per channel/quality pair, and at most two quality variants per channel.
-  const seen = new Set();
-  const perChannel = new Map();
-  const unique = [];
+  // A portal account can only carry max_connections streams at once, but one
+  // account often mirrors the same top channel on every portal. Picking one
+  // feed per account first filled the list with "Race Data Feed" backups and
+  // hid every other channel. Prioritise channel coverage instead: choose the
+  // best feed for each distinct channel, spreading accounts one round at a
+  // time so no single account dominates the start of the list.
+  const accountKey = (f) => {
+    if (f.portal?.url) return `${f.portal.url}|${f.portal.username ?? ''}`;
+    if (f.source === 'Xtream') return `xtream|${cfg.xtreamUrl}|${cfg.xtreamUser}`;
+    if (f.source === 'M3U') return `m3u|${cfg.m3uUrl}`;
+    try {
+      const u = new URL(f.url);
+      const parts = u.pathname.split('/');
+      const liveIndex = parts.indexOf('live');
+      return `${u.origin}|${liveIndex >= 0 ? parts[liveIndex + 1] ?? '' : ''}`;
+    } catch {
+      return f.url;
+    }
+  };
+  const channelKeyOf = (f) => channelKey(f.name);
+  const byChannel = new Map();
   for (const f of chosen) {
-    const channel = displayName(f.name).toLowerCase();
-    const key = `${channel}|${f.quality ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const count = perChannel.get(channel) ?? 0;
-    if (count >= 2) continue;
-    perChannel.set(channel, count + 1);
-    unique.push(f);
+    const key = channelKeyOf(f);
+    if (!byChannel.has(key)) byChannel.set(key, []);
+    byChannel.get(key).push(f);
   }
+  const limit = Math.max(1, Math.min(50, Number(cfg.maxStreams) || 20));
+  const picked = [];
+  const usedChannels = new Set();
+  const perAccount = new Map();
+  // An auto account that never answered a probe is busy (or unreachable), so
+  // only one of its feeds is useful as a fallback. A healthy account can carry
+  // several distinct channels.
+  const verifiedAccounts = new Set();
+  for (const f of chosen) {
+    if (f.source === 'Auto' && f.alive === true) verifiedAccounts.add(accountKey(f));
+  }
+  const canUse = (f, allowance) => {
+    const account = accountKey(f);
+    const count = perAccount.get(account) ?? 0;
+    if (f.source === 'Auto' && !verifiedAccounts.has(account)) return count < 1;
+    return count < allowance;
+  };
+  // Raise the per-account allowance only when no unpicked channel can fit.
+  // This keeps the first pass spread across accounts, then still surfaces
+  // channels that exist on only one account.
+  for (let allowance = 1; picked.length < limit && usedChannels.size < byChannel.size; allowance += 1) {
+    let progress = false;
+    for (const [key, feeds] of byChannel) {
+      if (picked.length >= limit) break;
+      if (usedChannels.has(key)) continue;
+      const feed = feeds.find((f) => canUse(f, allowance));
+      if (!feed) continue;
+      const account = accountKey(feed);
+      perAccount.set(account, (perAccount.get(account) ?? 0) + 1);
+      usedChannels.add(key);
+      picked.push(feed);
+      progress = true;
+    }
+    // At this allowance no remaining channel can fit. Raising it lets an
+    // account carry another channel; at `limit` every account qualifies.
+    if (!progress && allowance >= limit) break;
+  }
+  picked.sort(rank);
 
   const now = Date.now();
   const live = session?.start?.getTime() <= now && session?.end?.getTime() >= now;
-  const limit = Math.max(1, Math.min(50, Number(cfg.maxStreams) || 20));
   // Streams point straight at the portal: the addon never relays video bytes.
-  return unique.slice(0, limit).map((f) => buildStream(f, {
+  return picked.map((f) => buildStream(f, {
     url: f.url,
     live,
     session,
@@ -175,8 +230,13 @@ async function autoCandidates(cfg, fast = false) {
   } else {
     ensureFresh(false); // stale cache refreshes in the background
   }
-  const alive = getAliveHits();
-  const list = alive.length ? alive : getHits();
+  // Include unknown feeds as backups. A feed that could not be probed because
+  // its single-slot account was busy is not dead, and dropping it would leave
+  // the list with no alternatives when that account is the only source.
+  // Confirmed-dead feeds only appear when there is nothing better at all.
+  const all = getHits();
+  const usable = all.filter((h) => h.alive !== false);
+  const list = usable.length ? usable : all;
   return list.map((h) => ({
     id: h.id,
     name: h.name,

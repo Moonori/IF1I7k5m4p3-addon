@@ -184,7 +184,15 @@ const MIN_BYTES = 16 * 1024;
 const MAX_BYTES = 64 * 1024;
 const PROBE_TIMEOUT = 8000;
 
-export async function isAlive(url) {
+/**
+ * Probe one stream URL and report why it failed.
+ *
+ * A portal with `max_connections=1` answers 401/429 while its only slot is in
+ * use. That means the account is busy, not that the channel is dead, so the
+ * harvester must not poison the cache with those feeds. Returns:
+ *   { state: 'alive' | 'dead' | 'busy', status: number | null }
+ */
+export async function probeStream(url) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT);
   try {
@@ -192,17 +200,27 @@ export async function isAlive(url) {
       headers: {
         'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
         Accept: '*/*',
-        Connection: 'keep-alive',
+        // Ask the portal to close this socket as soon as we are done. A
+        // keep-alive socket can keep the account's only slot marked active
+        // long after the probe, blocking real playback.
+        Connection: 'close',
         Range: `bytes=0-${MAX_BYTES - 1}`,
       },
       redirect: 'follow',
       signal: ctrl.signal,
     });
-    if (res.status !== 206 && (res.status < 200 || res.status >= 300)) return false;
+    if (res.status === 401 || res.status === 429) {
+      return { state: 'busy', status: res.status };
+    }
+    if (res.status !== 206 && (res.status < 200 || res.status >= 300)) {
+      return { state: 'dead', status: res.status };
+    }
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-    if (/(text\/html|application\/json|text\/xml|text\/plain)/.test(ct)) return false;
+    if (/(text\/html|application\/json|text\/xml|text\/plain)/.test(ct)) {
+      return { state: 'dead', status: res.status };
+    }
     const reader = res.body?.getReader();
-    if (!reader) return false;
+    if (!reader) return { state: 'dead', status: res.status };
     const chunks = [];
     let size = 0;
     try {
@@ -215,10 +233,15 @@ export async function isAlive(url) {
     } catch { /* partial body is fine */ }
     try { await reader.cancel(); } catch { /* ignore */ }
     const buf = Buffer.concat(chunks);
-    if (size === 0) return false;
+    if (size === 0) return { state: 'dead', status: res.status };
 
     const isM3U8 = ct.includes('mpegurl') || url.toLowerCase().includes('.m3u8');
-    if (isM3U8) return buf.subarray(0, 1024).toString('utf8').includes('#EXTM3U');
+    if (isM3U8) {
+      return {
+        state: buf.subarray(0, 1024).toString('utf8').includes('#EXTM3U') ? 'alive' : 'dead',
+        status: res.status,
+      };
+    }
 
     if (buf[0] === 0x47) {
       let ok = true;
@@ -226,22 +249,29 @@ export async function isAlive(url) {
       for (let i = 0; i + 188 <= buf.length && n < 10; i += 188, n++) {
         if (buf[i] !== 0x47) { ok = false; break; }
       }
-      if (ok && n >= 3) return true;
+      if (ok && n >= 3) return { state: 'alive', status: res.status };
     }
     const s4 = buf.length >= 4 ? buf.subarray(0, 4).toString('latin1') : '';
-    if (s4 === 'ftyp') return true;
+    if (s4 === 'ftyp') return { state: 'alive', status: res.status };
     const s7 = buf.length >= 7 ? buf.subarray(0, 7).toString('latin1') : '';
-    if (s7 === '#EXTM3U' || s7.startsWith('#EXT')) return true;
-    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true;
-    if (buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) return true;
-    if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] >= 0xb0) return true;
-    if (size >= 32 * 1024) return true;
-    return false;
+    if (s7 === '#EXTM3U' || s7.startsWith('#EXT')) return { state: 'alive', status: res.status };
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return { state: 'alive', status: res.status };
+    if (buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) return { state: 'alive', status: res.status };
+    if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] >= 0xb0) return { state: 'alive', status: res.status };
+    if (size >= 32 * 1024) return { state: 'alive', status: res.status };
+    return { state: 'dead', status: res.status };
   } catch {
-    return false;
+    return { state: 'dead', status: null };
   } finally {
     clearTimeout(timer);
+    // Abort after cancel too: this destroys the socket instead of leaving the
+    // response body half-open on the portal's connection counter.
+    try { ctrl.abort(); } catch { /* ignore */ }
   }
+}
+
+export async function isAlive(url) {
+  return (await probeStream(url)).state === 'alive';
 }
 
 // ── concurrency-limited mapping ──────────────────────────────────────────

@@ -13,7 +13,7 @@ import { loadCatalog, shuffle } from './catalog/index.js';
 import { verifyPortal, getLiveStreams, streamUrl } from './portals.js';
 import { getSecret } from './secret.js';
 import {
-  isF1Channel, channelPriority, languageOf, tagsOf, isAlive, mapLimited,
+  isF1Channel, channelPriority, languageOf, tagsOf, probeStream, mapLimited,
 } from './matching.js';
 
 function intEnv(name, fallback) {
@@ -39,8 +39,13 @@ const CONFIG = {
   file: process.env.F1_HARVEST_FILE || path.join(process.cwd(), 'data', 'harvest.json'),
 };
 
+// v2 changed probe semantics: 401/429 is "busy" (unknown), and an unprobed
+// feed is no longer assumed alive. Old caches must not be trusted.
+const STATE_VERSION = 2;
+const DEAD_RECHECK_MS = 15 * 60 * 1000;
+
 const EMPTY_STATE = () => ({
-  version: 1,
+  version: STATE_VERSION,
   updatedAt: 0,
   lastAttemptAt: 0,
   startedAt: 0,
@@ -80,6 +85,7 @@ export function encryptState(obj) {
 }
 
 let loadedLegacyPlaintext = false;
+let loadedOldState = false;
 
 /** Decrypt a stored harvest state; legacy plaintext files are returned as-is. */
 export function decryptState(raw) {
@@ -100,18 +106,52 @@ export function decryptState(raw) {
   ]).toString('utf8'));
 }
 
+/**
+ * Bring a stored cache up to the current probe semantics.
+ *
+ * Before v2, 401/429 was stored as `alive: false` and every unprobed sibling
+ * on a single-slot account was stored as `alive: true`. Both claims are wrong:
+ * one hid valid channels, the other promised untested ones. Loaded feeds start
+ * as unknown so the next scan decides.
+ */
+export function migrateState(parsed) {
+  const version = Number(parsed?.version) || 0;
+  const old = version < STATE_VERSION;
+  const sourceHits = Array.isArray(parsed?.hits) ? parsed.hits : [];
+  const hits = old
+    ? sourceHits.map((h) => ({ ...h, alive: null, probedAt: null }))
+    : sourceHits;
+  // The top-level counters are derived from hits; keep the admin stats honest
+  // too, otherwise /debug keeps reporting the pre-upgrade alive count.
+  const stats = old && parsed?.stats
+    ? {
+      ...parsed.stats,
+      hitsFound: hits.length,
+      hitsAlive: hits.filter((h) => h.alive === true).length,
+    }
+    : parsed?.stats;
+  return {
+    ...parsed,
+    version: STATE_VERSION,
+    hits,
+    ...(stats ? { stats } : {}),
+  };
+}
+
 function loadState() {
   try {
     const raw = fs.readFileSync(CONFIG.file, 'utf8');
     const parsed = decryptState(raw);
+    if ((Number(parsed?.version) || 0) < STATE_VERSION) loadedOldState = true;
+    const migrated = migrateState(parsed);
     const base = EMPTY_STATE();
     return {
       ...base,
-      ...parsed,
+      ...migrated,
       running: false,
-      stats: { ...base.stats, ...(parsed.stats ?? {}) },
-      portals: Array.isArray(parsed.portals) ? parsed.portals : [],
-      hits: Array.isArray(parsed.hits) ? parsed.hits : [],
+      stats: { ...base.stats, ...(migrated.stats ?? {}) },
+      portals: Array.isArray(migrated.portals) ? migrated.portals : [],
+      hits: Array.isArray(migrated.hits) ? migrated.hits : [],
     };
   } catch {
     // Missing, unreadable or undecryptable (secret rotated) → cold start.
@@ -133,9 +173,8 @@ function saveState() {
 
 let state = loadState();
 let running = null;
-// Migrate a legacy plaintext file as soon as it is loaded, so credentials do
-// not linger on disk until the first scan.
-if (loadedLegacyPlaintext) saveState();
+// Persist legacy plaintext migration and the v1 → v2 flag reset immediately.
+if (loadedLegacyPlaintext || loadedOldState) saveState();
 
 function dedupePortals(portals) {
   const seen = new Set();
@@ -145,6 +184,83 @@ function dedupePortals(portals) {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Parse an account's `max_connections` value.
+ *
+ * Missing or invalid defaults to 1 (the safe assumption for free portals).
+ * `0` means unlimited on panels that use it that way, so it must not be
+ * treated as a single-slot account.
+ */
+export function connectionLimit(portal) {
+  const raw = portal?.maxConnections;
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : 1;
+}
+
+/**
+ * Probe a portal's feeds without taking its last connection away from a
+ * viewer.
+ *
+ * `max_connections=1` accounts are the norm on free portals. Opening every F1
+ * feed to test it keeps that single slot busy for minutes and makes playback
+ * answer 401 until the portal times the stale session out. One healthy feed is
+ * enough to certify the account; the rest of its line-up shares the same slot.
+ * A 401/429 means "busy", so it is recorded as unknown, never as dead.
+ */
+async function probePortal(portal, hits, previousAlive) {
+  // Never inherit `alive: true` from an older scan: only the feeds probed in
+  // this pass are verified. A recent dead result is reused briefly, then
+  // re-probed; everything else is unknown. This also avoids the old v1 cache
+  // (which stored 401 as dead) hiding a feed forever.
+  const unprobed = (h) => {
+    const previous = previousAlive.get(h.url);
+    const freshDead = previous?.alive === false
+      && previous.probedAt
+      && Date.now() - previous.probedAt < DEAD_RECHECK_MS;
+    return freshDead
+      ? { alive: false, probedAt: previous.probedAt }
+      : { alive: null, probedAt: null };
+  };
+  if (!CONFIG.probe) return hits.map((h) => ({ ...h, alive: true }));
+
+  const maxConnections = connectionLimit(portal);
+  const budget = Math.min(hits.length, 2);
+  const out = [];
+  let probed = 0;
+  let busy = false;
+
+  for (let i = 0; i < hits.length; i += 1) {
+    const hit = hits[i];
+    if (busy || probed >= budget) {
+      out.push({ ...hit, ...unprobed(hit) });
+      continue;
+    }
+    const result = await probeStream(hit.url);
+    probed += 1;
+    if (result.state === 'busy') {
+      busy = true;
+      out.push({ ...hit, alive: null, probedAt: null });
+      continue;
+    }
+    if (result.state === 'alive') {
+      out.push({ ...hit, alive: true, probedAt: Date.now() });
+      if (maxConnections === 1) {
+        // One feed is enough to certify this account. The rest of the line-up
+        // shares the same slot, so leave it unprobed (unknown) rather than
+        // claiming every channel is alive.
+        for (let j = i + 1; j < hits.length; j += 1) {
+          out.push({ ...hits[j], ...unprobed(hits[j]) });
+        }
+        return out;
+      }
+    } else {
+      out.push({ ...hit, alive: false, probedAt: Date.now() });
+    }
   }
   return out;
 }
@@ -212,6 +328,10 @@ async function scan() {
             username: portal.username,
             password: portal.password,
             name: portal.name || portal.url,
+            // Probe budgeting uses this: 1 means one healthy feed certifies
+            // the account; 0 means unlimited. Kept with the hit for the cache.
+            maxConnections: portal.maxConnections ?? '1',
+            activeConnections: portal.activeConnections ?? '0',
           },
           streamId: s.id,
           epgChannelId: s.epgChannelId || '',
@@ -228,11 +348,21 @@ async function scan() {
     let unique = [...byUrl.values()];
     state.stats.channelsScanned = unique.length;
 
+    const previousAlive = new Map();
+    for (const h of state.hits) {
+      if (h?.url) {
+        previousAlive.set(h.url, {
+          alive: h.alive ?? null,
+          probedAt: Number(h.probedAt) || 0,
+        });
+      }
+    }
+
     if (CONFIG.probe) {
-      // IPTV portals commonly enforce max_connections=1. Probing every feed of
-      // a portal at once gets the account banned and poisons the cache with
-      // feeds that answer 401 a minute later. Probe one feed per host at a
-      // time, while different hosts still run in parallel.
+      // IPTV portals commonly enforce max_connections=1. Probe one host at a
+      // time, and only a sample per account; opening every feed keeps the only
+      // slot busy and poisons the cache with feeds that answer 401 a minute
+      // later. Different hosts still run in parallel.
       const hosts = new Map();
       for (const h of unique) {
         let host = '?';
@@ -244,8 +374,17 @@ async function scan() {
         [...hosts.values()],
         Math.max(1, Math.min(4, CONFIG.probeConcurrency)),
         async (group) => {
+          const byPortal = new Map();
+          for (const h of group) {
+            const portal = h.portal || {};
+            const key = `${portal.url || ''}|${portal.username || ''}`;
+            if (!byPortal.has(key)) byPortal.set(key, { portal, hits: [] });
+            byPortal.get(key).hits.push(h);
+          }
           const probed = [];
-          for (const h of group) probed.push({ ...h, alive: await isAlive(h.url) });
+          for (const { portal, hits } of byPortal.values()) {
+            probed.push(...await probePortal(portal, hits, previousAlive));
+          }
           return probed;
         },
       );
