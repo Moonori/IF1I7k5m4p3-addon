@@ -182,20 +182,14 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
 }
 
 /**
- * Number repeat feeds of the same logical channel in display order:
- * `Sky Sports F1`, `Sky Sports F1 #2`, `Sky Sports F1 #3`, ...
+ * Prefix every playable feed in display order: `1.`, `2.`, through `N.`.
  * Returns new stream objects and leaves the input untouched.
  */
-export function numberDuplicateStreams(streams) {
-  const counts = new Map();
-  return streams.map((stream) => {
-    const key = channelKey(stream.name);
-    const occurrence = (counts.get(key) ?? 0) + 1;
-    counts.set(key, occurrence);
-    return occurrence === 1
-      ? { ...stream }
-      : { ...stream, name: `${stream.name} #${occurrence}` };
-  });
+export function numberStreams(streams) {
+  return streams.map((stream, index) => ({
+    ...stream,
+    name: `${index + 1}. ${stream.name}`,
+  }));
 }
 
 /**

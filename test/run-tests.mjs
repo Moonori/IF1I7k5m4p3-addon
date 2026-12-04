@@ -647,7 +647,7 @@ await test('buildStream: upcoming start time and ended fallback', () => {
   );
   assert.ok(ended.description.includes('Ended'), ended.description);
 });
-await test('numberDuplicateStreams: backups get #2, #3 in display order', () => {
+await test('numberStreams: prefixes every feed 1. through N. in display order', () => {
   const streams = [
     { name: 'Sky Sports F1', description: 'English · 1080p', url: 'http://example/1.ts' },
     { name: 'Sky Sports F1 (Arabic)', description: 'Arabic · 720p', url: 'http://example/2.ts' },
@@ -656,14 +656,14 @@ await test('numberDuplicateStreams: backups get #2, #3 in display order', () => 
     { name: 'F1 TV - Data Feed', description: 'English · 1080p', url: 'http://example/5.ts' },
     { name: 'F1 TV - Race Feed', description: 'English · 720p', url: 'http://example/6.ts' },
   ];
-  const numbered = format.numberDuplicateStreams(streams);
+  const numbered = format.numberStreams(streams);
   assert.deepEqual(numbered.map((s) => s.name), [
-    'Sky Sports F1',
-    'Sky Sports F1 (Arabic) #2',
-    'Sky Sports F1 #3',
-    'F1 TV - Race Feed',
-    'F1 TV - Data Feed',
-    'F1 TV - Race Feed #2',
+    '1. Sky Sports F1',
+    '2. Sky Sports F1 (Arabic)',
+    '3. Sky Sports F1',
+    '4. F1 TV - Race Feed',
+    '5. F1 TV - Data Feed',
+    '6. F1 TV - Race Feed',
   ]);
   assert.equal(numbered[1].description, 'Arabic · 720p');
   assert.equal(numbered[1].url, 'http://example/2.ts');
@@ -1370,11 +1370,14 @@ await test('all sources: keeps unverified backups, drops dead, ignores maxStream
     assert.equal(plain.filter((s) => s.url).length, 1, 'plain still honors maxStreams');
     const real = all.filter((s) => s.url);
     assert.equal(real.length, 4, 'all non-dead auto feeds must remain');
+    real.forEach((s, index) => {
+      assert.match(s.name, new RegExp(`^${index + 1}\\. `),
+        `stream ${index + 1} must be numbered in display order: ${s.name}`);
+    });
     const skyNames = real
       .map((s) => s.name)
-      .filter((name) => name === 'Sky Sports F1' || name.startsWith('Sky Sports F1 #'));
-    assert.deepEqual(skyNames, ['Sky Sports F1', 'Sky Sports F1 #2'],
-      'backups must remain and be numbered in display order');
+      .filter((name) => name.includes('Sky Sports F1'));
+    assert.equal(skyNames.length, 2, 'backups must remain');
     assert.equal(all[0].name, '📊 Stream Stats', 'status row stays unnumbered');
     assert.ok(!real.some((s) => s.url.endsWith('/4.ts')), 'dead feed must be removed');
     assert.match(all[0].description, /Showing 4\b/);
@@ -1542,17 +1545,20 @@ await test('auto discovery: single-slot portals are probed once and keep channel
     const plainReal = plain.streams.filter((s) => s.url);
     const allReal = all.streams.filter((s) => s.url);
     const accounts = plainReal.map((s) => new URL(s.url).pathname.split('/')[2]);
-    const channels = plainReal.map((s) => format.channelKey(s.name));
+    const channels = plainReal.map((s) => format.channelKey(s.name.replace(/^\d+\. /, '')));
     assert.equal(plainReal.length, 3, `expected one entry per channel, got: ${plainReal.map((s) => s.name).join(' | ')}`);
     assert.deepEqual([...channels].sort(), ['f1 tv data feed', 'f1 tv race feed', 'sky sports f1'],
       `expected exactly three logical channels, got: ${plainReal.map((s) => s.name).join(' | ')}`);
-    assert.ok(plainReal.every((s) => !/ #\d+$/.test(s.name)),
-      `plain one-per-channel list must stay unnumbered: ${plainReal.map((s) => s.name).join(' | ')}`);
+    const plainNames = plainReal.map((s) => s.name);
+    plainNames.forEach((name, index) => {
+      assert.match(name, new RegExp(`^${index + 1}\\. `),
+        `plain streams must be numbered in display order: ${plainNames.join(' | ')}`);
+    });
     const allNames = allReal.map((s) => s.name);
-    assert.ok(allNames.some((name) => / #\d+$/.test(name)),
-      `All Sources backups must be numbered: ${allNames.join(' | ')}`);
-    assert.ok(allNames.every((name) => !/ #1$/.test(name)),
-      'first occurrence must stay unnumbered');
+    allNames.forEach((name, index) => {
+      assert.match(name, new RegExp(`^${index + 1}\\. `),
+        `All Sources streams must be numbered in display order: ${allNames.join(' | ')}`);
+    });
     assert.ok(new Set(accounts).size >= 2, `all feeds came from one account: ${accounts.join(', ')}`);
     assert.ok(accounts.filter((a) => a === 'alpha').length <= 1,
       `busy account occupies more than one entry: ${accounts.join(', ')}`);

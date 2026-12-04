@@ -12,7 +12,7 @@ import {
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
 import {
-  buildStream, channelKey, buildStatusStream, numberDuplicateStreams,
+  buildStream, channelKey, buildStatusStream, numberStreams,
 } from './format.js';
 
 const PROBE_CONCURRENCY = 12;
@@ -153,7 +153,7 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
     live,
     session,
   }));
-  return numberDuplicateStreams(streams);
+  return numberStreams(streams);
 }
 
 /**
