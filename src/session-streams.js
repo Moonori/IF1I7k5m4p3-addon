@@ -53,11 +53,13 @@ export async function findSessionStreams(cfg, session, options = {}) {
  * the harvest cache and already-parsed guide data, with no network calls, so
  * Stremio/AIOStreams get the list immediately instead of timing out.
  */
-async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
+async function findRealSessionStreams(cfg, session, { fast = true, allSources = false } = {}) {
   const [auto, m3u, xt] = await Promise.all([
     autoCandidates(cfg, fast),
-    m3uCandidates(cfg),
-    xtreamCandidates(cfg),
+    // All Sources is auto-discovery only: user M3U/Xtream feeds stay in the
+    // plain list and must never leak into the "every source" view.
+    allSources ? [] : m3uCandidates(cfg),
+    allSources ? [] : xtreamCandidates(cfg),
   ]);
 
   let candidates = dedupe([...auto, ...m3u, ...xt]);
@@ -111,9 +113,15 @@ async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
   }
 
   // Prefer feeds that answered; if every probe failed, still return candidates.
+  // All Sources is a superset: keep verified and unverified feeds, but never a
+  // feed the harvester confirmed dead, even when it is the only one left.
   const anyAlive = chosen.some((c) => c.alive === true);
-  if (anyAlive) chosen = chosen.filter((c) => c.alive !== false);
-  if (!chosen.length) chosen = candidates;
+  if (allSources) {
+    chosen = chosen.filter((c) => c.alive !== false);
+  } else {
+    if (anyAlive) chosen = chosen.filter((c) => c.alive !== false);
+    if (!chosen.length) chosen = candidates;
+  }
 
   const aliveRank = (c) => (c.alive === true ? 2 : c.alive === false ? 0 : 1);
   const rank = (a, b) =>
@@ -125,6 +133,26 @@ async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
     || a.name.localeCompare(b.name);
   chosen.sort(rank);
 
+  const now = Date.now();
+  const live = session?.start?.getTime() <= now && session?.end?.getTime() >= now;
+  // All Sources is a flat superset: same-channel backups and unverified feeds
+  // stay, with no per-account allowance and no maxStreams cap.
+  const picked = allSources ? chosen : pickDiverseFeeds(chosen, cfg, rank);
+
+  // Streams point straight at the portal: the addon never relays video bytes.
+  return picked.map((f) => buildStream(f, {
+    url: f.url,
+    live,
+    session,
+  }));
+}
+
+/**
+ * Pick at most `maxStreams` feeds, aiming for channel coverage first: one feed
+ * per logical channel, spreading accounts one round at a time so no single
+ * account dominates the start of the list.
+ */
+function pickDiverseFeeds(chosen, cfg, rank) {
   // A portal account can only carry max_connections streams at once, but one
   // account often mirrors the same top channel on every portal. Picking one
   // feed per account first filled the list with "Race Data Feed" backups and
@@ -189,15 +217,7 @@ async function findRealSessionStreams(cfg, session, { fast = true } = {}) {
     if (!progress && allowance >= limit) break;
   }
   picked.sort(rank);
-
-  const now = Date.now();
-  const live = session?.start?.getTime() <= now && session?.end?.getTime() >= now;
-  // Streams point straight at the portal: the addon never relays video bytes.
-  return picked.map((f) => buildStream(f, {
-    url: f.url,
-    live,
-    session,
-  }));
+  return picked;
 }
 
 function dedupe(list) {

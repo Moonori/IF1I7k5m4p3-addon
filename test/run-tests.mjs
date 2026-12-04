@@ -1033,6 +1033,13 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.match(dashboard, /role="tooltip"/);
     assert.match(dashboard, /All addon visitors/);
 
+    // Checked after the analytics snapshot: an All Sources list with no auto
+    // feeds is legitimately empty, so it must not pollute the playable-list
+    // "empty" counter asserted above.
+    const allStr = await (await fetch(`${base}/stream/movie/${gpAll.id}.json`)).json();
+    assert.equal(allStr.streams.length, 1, 'All Sources must ignore M3U feeds');
+    assert.match(allStr.streams[0].description, /Showing 0\b/);
+
     // Old session IDs must keep working for clients holding a cached catalog.
     const debug = await (await fetch(`http://127.0.0.1:${PORT}/debug`)).json();
     const raceSession = debug.sessions.find((s) => s.name.includes('Abu Dhabi') && s.name.includes('Race'));
@@ -1274,6 +1281,99 @@ await test('non-fast requests leave harvested auto feeds alone', async () => {
   }
 });
 
+// ── unit: All Sources keeps every non-dead auto feed ──
+await test('all sources: keeps unverified backups, drops dead, ignores maxStreams', async () => {
+  const harvestFile = path.join(TMP, 'harvest-all-sources.json');
+  const hit = (id, name, alive, portal, streamId) => ({
+    id, name, source: 'auto', alive, probedAt: alive === null ? null : Date.now(),
+    url: `http://127.0.0.1:${portal}/${streamId}.ts`, lang: 'en', quality: 'HD',
+    priority: 100, portal: { url: `http://127.0.0.1:${portal}`, username: 'u', maxConnections: '1' },
+    streamId,
+  });
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 2, updatedAt: Date.now(), stats: {}, portals: [],
+    hits: [
+      hit('a1', 'Sky Sports F1', true, 1, 1),
+      hit('a2', 'Sky Sports F1', null, 1, 2),
+      hit('b1', 'F1 TV - Race Feed', null, 2, 3),
+      hit('b2', 'F1 TV - Data Feed', false, 2, 4),
+      hit('c1', 'F1 TV - Race Feed', true, 3, 5),
+    ],
+  }), 'utf8');
+  const script = `
+    import { findSessionStreams } from ${JSON.stringify(pathToFileURL(path.join(process.cwd(), 'src', 'session-streams.js')).href)};
+    const session = { shortName:'Abu Dhabi GP', raceName:'Abu Dhabi Grand Prix', circuit:'Yas Marina Circuit', label:'Race', type:'Race', start:new Date(Date.now()-3600e3), end:new Date(Date.now()+3600e3) };
+    const cfg = { autoDiscover:true, englishOnly:false, probe:false, epg:false, maxStreams:1, firstRunWaitMs:0 };
+    const all = await findSessionStreams(cfg, session, { fast:true, allSources:true });
+    const plain = await findSessionStreams(cfg, session, { fast:true });
+    process.stdout.write(JSON.stringify({ all, plain }));
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, F1_HARVEST_FILE: harvestFile, F1_REFRESH_MS: '600000' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  try {
+    const code = await new Promise((resolve) => child.on('exit', resolve));
+    assert.equal(code, 0, `child failed: ${stderr}`);
+    const { all, plain } = JSON.parse(stdout);
+    assert.equal(plain.filter((s) => s.url).length, 1, 'plain still honors maxStreams');
+    const real = all.filter((s) => s.url);
+    assert.equal(real.length, 4, 'all non-dead auto feeds must remain');
+    assert.equal(real.filter((s) => s.name === 'Sky Sports F1').length, 2, 'backups must remain');
+    assert.ok(!real.some((s) => s.url.endsWith('/4.ts')), 'dead feed must be removed');
+    assert.match(all[0].description, /Showing 4\b/);
+  } finally {
+    child.kill();
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+  }
+});
+
+// ── unit: All Sources is status-only when every harvested feed is dead ──
+await test('all sources: a dead-only harvest is status-only', async () => {
+  const harvestFile = path.join(TMP, 'harvest-all-sources-dead.json');
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 2, updatedAt: Date.now(), stats: {}, portals: [],
+    hits: [{
+      id: 'dead-1', name: 'Sky Sports F1', source: 'auto', alive: false, probedAt: Date.now(),
+      url: 'http://127.0.0.1:1/1.ts', lang: 'en', quality: 'HD', priority: 100,
+      portal: { url: 'http://127.0.0.1:1', username: 'u', maxConnections: '1' },
+      streamId: 1,
+    }],
+  }), 'utf8');
+  const script = `
+    import { findSessionStreams } from ${JSON.stringify(pathToFileURL(path.join(process.cwd(), 'src', 'session-streams.js')).href)};
+    const session = { shortName:'Abu Dhabi GP', raceName:'Abu Dhabi Grand Prix', circuit:'Yas Marina Circuit', label:'Race', type:'Race', start:new Date(Date.now()-3600e3), end:new Date(Date.now()+3600e3) };
+    const cfg = { autoDiscover:true, englishOnly:false, probe:false, epg:false, maxStreams:1, firstRunWaitMs:0 };
+    const all = await findSessionStreams(cfg, session, { fast:true, allSources:true });
+    process.stdout.write(JSON.stringify(all));
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, F1_HARVEST_FILE: harvestFile, F1_REFRESH_MS: '600000' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  try {
+    const code = await new Promise((resolve) => child.on('exit', resolve));
+    assert.equal(code, 0, `child failed: ${stderr}`);
+    const all = JSON.parse(stdout);
+    assert.equal(all.length, 1, 'dead-only All Sources must be status-only');
+    assert.match(all[0].description, /Showing 0\b/);
+    assert.ok(!all.some((s) => s.url));
+  } finally {
+    child.kill();
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+  }
+});
+
 // ── end-to-end: old harvest cache must not poison the next scan ──
 await test('harvest state: legacy alive flags are discarded on load', async () => {
   const harvestFile = path.join(TMP, 'harvest-legacy-state.json');
@@ -1382,20 +1482,30 @@ await test('auto discovery: single-slot portals are probed once and keep channel
     assert.equal(harvest.aliveHits, 1,
       `single-slot probes should verify exactly one feed, got ${harvest.aliveHits}`);
 
-    const str = await (await fetch(`${base}/stream/movie/f1es401839147.json`)).json();
-    const real = str.streams.filter((s) => s.url);
-    const accounts = real.map((s) => new URL(s.url).pathname.split('/')[2]);
-    const channels = real.map((s) => format.channelKey(s.name));
-    assert.equal(real.length, 3, `expected one entry per channel, got: ${real.map((s) => s.name).join(' | ')}`);
+    const cat = await (await fetch(`${base}/catalog/movie/f1.json`)).json();
+    const gp = cat.metas.find((m) => m.name === 'Abu Dhabi GP');
+    const gpAll = cat.metas.find((m) => m.name === 'Abu Dhabi GP - All Sources');
+    assert.ok(gp && gpAll, `expected both GP items: ${cat.metas.map((m) => m.name).join(' | ')}`);
+    const plain = await (await fetch(`${base}/stream/movie/${gp.id}.json`)).json();
+    const all = await (await fetch(`${base}/stream/movie/${gpAll.id}.json`)).json();
+    const plainReal = plain.streams.filter((s) => s.url);
+    const allReal = all.streams.filter((s) => s.url);
+    const accounts = plainReal.map((s) => new URL(s.url).pathname.split('/')[2]);
+    const channels = plainReal.map((s) => format.channelKey(s.name));
+    assert.equal(plainReal.length, 3, `expected one entry per channel, got: ${plainReal.map((s) => s.name).join(' | ')}`);
     assert.deepEqual([...channels].sort(), ['f1 tv data feed', 'f1 tv race feed', 'sky sports f1'],
-      `expected exactly three logical channels, got: ${real.map((s) => s.name).join(' | ')}`);
+      `expected exactly three logical channels, got: ${plainReal.map((s) => s.name).join(' | ')}`);
     assert.ok(new Set(accounts).size >= 2, `all feeds came from one account: ${accounts.join(', ')}`);
     assert.ok(accounts.filter((a) => a === 'alpha').length <= 1,
       `busy account occupies more than one entry: ${accounts.join(', ')}`);
     assert.equal(accounts[0], 'beta', `healthy account must rank first: ${accounts.join(', ')}`);
     assert.ok(accounts.includes('alpha'), 'busy account should still contribute a channel');
-    assert.match(str.streams[0].description, new RegExp(`Showing ${real.length}\\b`),
-      `status row must state how many streams are shown: ${str.streams[0].description}`);
+    assert.match(plain.streams[0].description, new RegExp(`Showing ${plainReal.length}\\b`),
+      `status row must state how many streams are shown: ${plain.streams[0].description}`);
+
+    assert.equal(allReal.length, harvest.hits, 'All Sources keeps every non-dead harvested feed');
+    assert.ok(allReal.length > plainReal.length, 'All Sources includes backups');
+    assert.match(all.streams[0].description, new RegExp(`Showing ${allReal.length}\\b`));
   } finally {
     child.kill();
     await new Promise((r) => fixtureServer.close(r));
