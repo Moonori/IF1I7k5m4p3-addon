@@ -189,8 +189,17 @@ function analyticsDays(c) {
   return Math.max(7, Math.min(90, Math.floor(n)));
 }
 
-function manifest(base = '') {
+function manifest(base = '', configured = false) {
   const search = [{ name: 'search', isRequired: false }];
+  const behaviorHints = {
+    configurable: true,
+    adult: false,
+    p2p: false,
+  };
+  // The bare manifest keeps the public status checker at needs-config instead
+  // of probing volatile portals. Configured installs omit the flag, exactly as
+  // NexoTV does, so Stremio does not loop back to its Configure button.
+  if (!configured) behaviorHints.configurationRequired = true;
   return {
     id: ADDON_ID,
     version: VERSION,
@@ -207,12 +216,7 @@ function manifest(base = '') {
       { type: 'tv', id: 'f1', name: 'F1 Sessions', extra: search },
       { type: 'tv', id: 'f1-live', name: 'F1 Live & Upcoming' },
     ],
-    behaviorHints: {
-      configurable: true,
-      configurationRequired: false,
-      adult: false,
-      p2p: false,
-    },
+    behaviorHints,
   };
 }
 
@@ -357,7 +361,7 @@ app.get('/stream/:type/:id', (c) => {
 app.get('/:config/manifest.json', (c) => {
   const cfg = parseConfig(c.req.param('config'));
   if (!cfg) return c.json({ error: 'Invalid config — enable auto-discovery or add an M3U/Xtream source.' }, 400);
-  return c.json(manifest(publicBase(c)));
+  return c.json(manifest(publicBase(c), true));
 });
 
 app.get('/:config/catalog/:type/:cat', (c) => {

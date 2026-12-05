@@ -411,10 +411,9 @@ function build() {
     showConfigError('Enable auto-discovery to generate an install link. Turn on “Scan public IPTV portals (Cloud Vault)” in Advanced discovery.', 'auto');
     return;
   }
-  const path = cfg.autoDiscover && !cfg.redditCatalog && !cfg.strictEnglish
-    && cfg.englishOnly && cfg.epg && cfg.maxStreams === 20
-    ? '/manifest.json'
-    : '/' + b64url(JSON.stringify(cfg)) + '/manifest.json';
+  // The bare manifest requires configuration, so every install uses the same
+  // full encoded config URL, whether the values are defaults or customized.
+  const path = '/' + b64url(JSON.stringify(cfg)) + '/manifest.json';
   renderInstallLinks(location.origin + path);
 }
 

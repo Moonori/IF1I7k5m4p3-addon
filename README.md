@@ -16,7 +16,10 @@ npm start           # http://localhost:7000/configure
 ```
 
 Open `/configure`, pick your options, and install the generated manifest URL.
-The bare `/manifest.json` URL works too with the default configuration.
+Stremio installs must use that configured URL, even with default settings. The
+bare `/manifest.json` intentionally marks configuration as required so the
+public status checker stops at needs-config; configured manifests omit that
+flag. Existing bare-link installs should reinstall with a generated link.
 
 ## Routes
 
@@ -25,8 +28,8 @@ The bare `/manifest.json` URL works too with the default configuration.
 | `/` | Redirects to `/configure` |
 | `/configure` | Setup page with install links |
 | `/<config>/configure` | Setup page pre-filled from an encoded config |
-| `/manifest.json` | Addon manifest (default config) |
-| `/<config>/manifest.json` | Addon manifest (encoded config) |
+| `/manifest.json` | Bare manifest; requires configuration for status monitoring |
+| `/<config>/manifest.json` | Installable manifest without the configuration requirement |
 | `/<config>/catalog/{movie,tv}/f1.json` | Grand Prix catalog |
 | `/<config>/meta/{movie,tv}/<id>.json` | Grand Prix details |
 | `/<config>/stream/{movie,tv}/<id>.json` | Stream list for a Grand Prix |

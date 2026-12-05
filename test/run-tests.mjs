@@ -369,6 +369,8 @@ await test('configure renderer: inline client script parses as JavaScript', asyn
   assert.ok(end > start, 'inline client script has a closing tag');
   const source = html.slice(start + startMarker.length, end);
   assert.ok(source.trim(), 'inline client script is not empty');
+  assert.match(source, /const path = '\/' \+ b64url\(JSON\.stringify\(cfg\)\) \+ '\/manifest\.json'/,
+    'default and custom installs should share the same full encoded config URL');
   assert.doesNotThrow(() => new vm.Script(source), 'client script must compile in the browser');
 });
 await test('harvest refresh API: empty token makes no request', async () => {
@@ -943,8 +945,17 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     await wait(900);
     const base = `http://127.0.0.1:${PORT}/${cfg}`;
 
+    const bareMan = await (await fetch(`http://127.0.0.1:${PORT}/manifest.json`)).json();
+    assert.equal(bareMan.configurationRequired, undefined,
+      'the checker flag belongs in behaviorHints, not at the root');
+    assert.equal(bareMan.behaviorHints.configurationRequired, true,
+      'the bare manifest keeps the status checker at needs-configuration');
+
     const man = await (await fetch(`${base}/manifest.json`)).json();
-    assert.equal(man.behaviorHints.configurationRequired, false);
+    assert.equal(man.configurationRequired, undefined,
+      'configured manifests must not carry a root-level checker flag');
+    assert.equal(man.behaviorHints.configurationRequired, undefined,
+      'configured manifests must let Stremio install, as NexoTV does');
     assert.deepEqual(man.types, ['movie', 'tv']);
     assert.equal(man.catalogs.length, 4);
     assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1'));
