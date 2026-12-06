@@ -10,4 +10,5 @@ beamup.json
 # Impeccable design artifacts and local agent state (not part of the addon)
 .impeccable/
 .superpowers/
+graphify-out/
 PRODUCT.md

@@ -1,0 +1,178 @@
+// Detailed playback-health checks. A feed is alive only with real media
+// evidence: valid MPEG-TS packets for TS, or a playlist and a real segment for
+// HLS. A 200 playlist alone is never enough.
+
+export const VERIFIED_TTL_MS = 3 * 60 * 60 * 1000;
+
+/** A feed counts as Verified Only for 3 hours after a detailed pass. */
+export function isRecentlyVerified(feed, now = Date.now()) {
+  const checkedAt = Number(feed?.probedAt ?? 0);
+  const age = now - checkedAt;
+  return feed?.alive === true
+    && checkedAt > 0
+    && age >= 0
+    && age <= VERIFIED_TTL_MS;
+}
+
+function httpResult(state, status, detail = null) {
+  return { state, status, detail: detail ?? `http-${status}` };
+}
+
+function requestHeaders() {
+  return {
+    'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
+    Accept: '*/*',
+    Connection: 'close',
+  };
+}
+
+async function probeHls(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const fetchPlaylist = async (target) => {
+      const res = await fetch(target, { headers: requestHeaders(), signal: ctrl.signal });
+      if (res.status === 401 || res.status === 429) return httpResult('busy', res.status);
+      if (res.status < 200 || res.status >= 300) return httpResult('dead', res.status);
+      const reader = res.body?.getReader();
+      if (!reader) return { state: 'unknown', status: res.status, detail: 'bad-playlist' };
+      const chunks = [];
+      let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 1024 * 1024) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          return { state: 'unknown', status: res.status, detail: 'bad-playlist' };
+        }
+        chunks.push(value);
+      }
+      return { status: res.status, url: res.url, text: Buffer.concat(chunks).toString('utf8') };
+    };
+
+    let current = await fetchPlaylist(url);
+    if (current.state) return current;
+
+    // One bounded master -> media step. Resolve each playlist against the final
+    // response URL so redirects and relative variant paths work.
+    if (/^#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF)/m.test(current.text)) {
+      const variant = current.text.split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line && !line.startsWith('#'));
+      if (!variant) return { state: 'unknown', status: current.status, detail: 'bad-playlist' };
+      current = await fetchPlaylist(new URL(variant, current.url).href);
+      if (current.state) return current;
+    }
+
+    if (!current.text.includes('#EXTM3U')) {
+      return { state: 'unknown', status: current.status, detail: 'bad-playlist' };
+    }
+    const segments = current.text.split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'));
+    if (!segments.length) return { state: 'unknown', status: current.status, detail: 'bad-playlist' };
+
+    // Prefer the newest segment: an older one may have expired already.
+    const segmentUrl = new URL(segments[segments.length - 1], current.url).href;
+    const segment = await fetch(segmentUrl, { headers: requestHeaders(), signal: ctrl.signal });
+    if (segment.status === 401 || segment.status === 429) {
+      return httpResult('busy', segment.status);
+    }
+    if (segment.status < 200 || segment.status >= 300) {
+      return httpResult('dead', segment.status);
+    }
+    const reader = segment.body?.getReader();
+    if (!reader) return { state: 'unknown', status: segment.status, detail: 'bad-segment' };
+    const chunks = [];
+    let size = 0;
+    try {
+      while (size < 16 * 1024) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        size += value.length;
+      }
+    } catch { /* a short segment is still useful evidence */ }
+    try { await reader.cancel(); } catch { /* ignore */ }
+    const buf = Buffer.concat(chunks);
+    let sync = 0;
+    for (let i = 0; i + 188 <= buf.length && i < 188 * 10; i += 188) {
+      if (buf[i] !== 0x47) break;
+      sync += 1;
+    }
+    if (sync >= 3) return { state: 'alive', status: segment.status, detail: 'hls-segment-ok' };
+    return { state: 'unknown', status: segment.status, detail: 'bad-segment' };
+  } catch {
+    return { state: 'unknown', status: null, detail: 'timeout' };
+  } finally {
+    clearTimeout(timer);
+    try { ctrl.abort(); } catch { /* ignore */ }
+  }
+}
+
+async function probeDetailedTs(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      headers: { ...requestHeaders(), Range: 'bytes=0-65535' },
+      signal: ctrl.signal,
+    });
+    if (res.status === 401 || res.status === 429) return httpResult('busy', res.status);
+    if (res.status < 200 || res.status >= 300) return httpResult('dead', res.status);
+    const reader = res.body?.getReader();
+    if (!reader) return { state: 'unknown', status: res.status, detail: 'bad-ts' };
+    const chunks = [];
+    let size = 0;
+    try {
+      while (size < 64 * 1024) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        size += value.length;
+      }
+    } catch { /* partial body is fine */ }
+    try { await reader.cancel(); } catch { /* ignore */ }
+    const buf = Buffer.concat(chunks);
+    const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+    const head = buf.subarray(0, 1024).toString('utf8');
+    if (ct.includes('mpegurl') || head.includes('#EXTM3U')) {
+      return { state: 'unknown', status: res.status, detail: 'hls' };
+    }
+    let sync = 0;
+    for (let i = 0; i + 188 <= buf.length && i < 188 * 10; i += 188) {
+      if (buf[i] !== 0x47) break;
+      sync += 1;
+    }
+    if (sync >= 3) return { state: 'alive', status: res.status, detail: 'ts-ok' };
+    return { state: 'unknown', status: res.status, detail: 'bad-ts' };
+  } catch {
+    return { state: 'unknown', status: null, detail: 'timeout' };
+  } finally {
+    clearTimeout(timer);
+    try { ctrl.abort(); } catch { /* ignore */ }
+  }
+}
+
+/** The URL a feed uses for playback, and therefore for detailed validation. */
+export function playbackProbeUrl(feed) {
+  const url = String(feed?.url ?? feed ?? '');
+  if ((feed?.source === 'Auto' || feed?.source === 'Xtream') && /\.ts(?=\?|$)/i.test(url)) {
+    return url.replace(/\.ts(?=\?|$)/i, '.m3u8');
+  }
+  return url;
+}
+
+/** Validate actual playback, returning state, HTTP status, and a short reason. */
+export async function probePlayback(url) {
+  if (/\.m3u8(?:\?|$)/i.test(String(url))) return probeHls(url);
+  const first = await probeDetailedTs(url);
+  if (first.detail === 'hls') return probeHls(url);
+  return first;
+}
+
+/** Validate a feed using the same URL the client will play. */
+export async function probeFeed(feed) {
+  return probePlayback(playbackProbeUrl(feed));
+}

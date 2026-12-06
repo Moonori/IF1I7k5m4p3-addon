@@ -15,6 +15,7 @@ import { sessionMeta } from './meta.js';
 import { findSessionStreams } from './session-streams.js';
 import { startHarvest, getStatus, harvestConfig } from './harvester.js';
 import { TORBOX_REFERRAL } from './format.js';
+import { httpLogEnabled } from './log.js';
 import {
   analyticsStatus, analyticsSummary, recordStreamRequest, recordVisit,
 } from './analytics.js';
@@ -34,7 +35,7 @@ const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 const ANALYTICS_TOKEN = process.env.F1_ANALYTICS_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.6.2';
+const VERSION = '0.7.0';
 const HARVEST_REFRESH_CLIENT = readFileSync(new URL('./client/harvest-refresh.js', import.meta.url), 'utf8');
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
@@ -133,7 +134,7 @@ app.use('/*', async (c, next) => {
   };
   recent.push(entry);
   if (recent.length > 60) recent.shift();
-  console.log(`[http] ${entry.method} ${path} ${entry.status} ${entry.ms}ms ua="${entry.ua}"`);
+  if (httpLogEnabled()) console.log(`[http] ${entry.method} ${path} ${entry.status} ${entry.ms}ms ua="${entry.ua}"`);
 });
 
 // ── analytics: aggregate, non-blocking ───────────────────────────────────
@@ -481,7 +482,9 @@ async function streamHandler(c, cfg) {
     // not actually depend on the session record, so answer anyway instead of
     // returning an empty list. Use a plausible on-air window: a 1970 date would
     // make scheduleLabel() render "Ended" under every feed.
-    console.warn(`[stream] session ${id} not in current schedule; serving cached feeds`);
+    if (httpLogEnabled()) {
+      console.warn(`[stream] session ${id} not in current schedule; serving cached feeds`);
+    }
     const now = Date.now();
     s = {
       id, type: '', label: '', shortName: '', raceName: '', circuit: '',
@@ -499,7 +502,7 @@ async function streamHandler(c, cfg) {
     console.error(`[stream] ${s.id} failed: ${e?.message ?? e}${e?.stack ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}`);
   }
   const playable = feeds.filter((f) => f?.url).length;
-  console.log(`[stream] ${s.id} -> ${feeds.length} feeds in ${Date.now() - started}ms`);
+  if (httpLogEnabled()) console.log(`[stream] ${s.id} -> ${feeds.length} feeds in ${Date.now() - started}ms`);
 
   // The status row is not playable, so `playable` is the true stream count.
   // This is the metric the dashboard headline reports, not the broader

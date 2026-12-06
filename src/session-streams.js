@@ -7,15 +7,16 @@ import { getLiveStreams, streamUrl, shortEpg } from './sources/xtream.js';
 import { shortEpg as portalShortEpg, normalizeUrl } from './portals.js';
 import { getHits, ensureFresh, waitForHits, getStatus } from './harvester.js';
 import {
-  matchesKeywords, epgScore, languageOf, probeStream, mapLimited, tagsOf,
+  matchesKeywords, epgScore, languageOf, mapLimited, tagsOf,
   qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
+import { applyUserHealth } from './rolling-validation.js';
+import { isRecentlyVerified } from './playback-health.js';
 import {
-  buildStream, channelKey, buildStatusStream, numberStreams,
+  buildStream, channelKey, buildStatusStream, buildVlcStream, numberStreams,
 } from './format.js';
 
-const PROBE_CONCURRENCY = 12;
 const EPG_CONCURRENCY = 6;
 const EPG_CACHE_MS = 5 * 60 * 1000;
 
@@ -23,7 +24,6 @@ const EPG_CACHE_MS = 5 * 60 * 1000;
 // the enrichment steps below run against a wall-clock budget instead of
 // blocking the response on every slow portal.
 const EPG_BUDGET_MS = 8000;
-const PROBE_BUDGET_MS = 8000;
 
 const epgCache = new Map(); // key -> { at, programmes }
 
@@ -51,7 +51,11 @@ function epgCached(key, loader) {
  */
 export async function findSessionStreams(cfg, session, options = {}) {
   const streams = await findRealSessionStreams(cfg, session, options);
-  return [buildStatusStream(getStatus(), streams.length), ...streams];
+  const info = buildStatusStream(getStatus(), streams.length);
+  if (!options.allSources && streams.length === 0) {
+    info.description += ' · No verified streams';
+  }
+  return [info, buildVlcStream(), ...streams];
 }
 
 /**
@@ -74,6 +78,7 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
 
   // 1. Is this even an F1 channel?
   candidates = candidates.filter((c) => matchesKeywords(c.name, F1_KEYWORDS, F1_EXCLUDE));
+  if (!allSources) candidates = applyUserHealth(candidates, cfg);
   if (!candidates.length) return [];
 
   // 2. Tag language up front so EPG work is spent on the feeds we want.
@@ -99,26 +104,8 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
   if (!chosen.length) return [];
 
   // 5. Liveness. Auto hits were already probed during harvest and must never
-  //    be re-probed from a request: doing so can take the account's only slot
-  //    away from a viewer. User sources are probed here when allowed to.
-  if (cfg.probe && !fast) {
-    const probeDeadline = Date.now() + PROBE_BUDGET_MS;
-    const needProbe = chosen.filter((c) =>
-      (c.source === 'M3U' || c.source === 'Xtream')
-      && (c.alive === undefined || c.alive === null));
-    if (needProbe.length) {
-      const probed = await mapLimited(needProbe.slice(0, 40), PROBE_CONCURRENCY, async (c) => {
-        if (Date.now() > probeDeadline) return c; // leave unknown; never block the reply
-        const result = await probeStream(c.url);
-        // A 401/429 is "busy", not dead: keep it unknown so a max_connections=1
-        // account is not hidden while it is already serving a viewer.
-        c.alive = result.state === 'alive' ? true : result.state === 'busy' ? null : false;
-        return c;
-      });
-      // mapLimited mutates the same objects; nothing else to merge.
-      void probed;
-    }
-  }
+  //    be re-probed from a request. User sources are handled by the shared
+  //    background user-health scheduler instead of a second direct probe path.
 
   // Prefer feeds that answered; if every probe failed, still return candidates.
   // All Sources is a superset: keep verified and unverified feeds, but never a
@@ -131,7 +118,11 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
     if (!chosen.length) chosen = candidates;
   }
 
-  const aliveRank = (c) => (c.alive === true ? 2 : c.alive === false ? 0 : 1);
+  // The plain GP entry is Verified Only: a detailed pass is valid for 3
+  // hours. All Sources remains the backup superset with health indicators.
+  if (!allSources) chosen = chosen.filter((c) => isRecentlyVerified(c));
+
+  const aliveRank = (c) => (isRecentlyVerified(c) ? 2 : c.alive === false ? 0 : 1);
   const rank = (a, b) =>
     (aliveRank(b) - aliveRank(a))
     || (b.score - a.score)
@@ -276,6 +267,8 @@ async function autoCandidates(cfg, fast = false) {
     langTag: tagsOf(h.name).lang,
     quality: h.quality || tagsOf(h.name).quality,
     alive: h.alive,
+    probedAt: h.probedAt ?? null,
+    detail: h.detail ?? null,
     priority: h.priority ?? channelPriority(h.name),
     portal: h.portal,
     host: h.host || '',
@@ -318,6 +311,7 @@ async function m3uCandidates(cfg) {
           name: c.name,
           url: c.url,
           source: 'M3U',
+          m3uUrl: cfg.m3uUrl,
           logo: c.logo || null,
           lang: languageOf(c.name, epgLang),
           langTag: tagsOf(c.name).lang,
@@ -343,6 +337,7 @@ async function xtreamCandidates(cfg) {
       name: s.name,
       url: streamUrl(base, cfg, s),
       source: 'Xtream',
+      portal: { url: base, username: cfg.xtreamUser },
       logo: s.icon || null,
       lang: languageOf(s.name),
       langTag: tagsOf(s.name).lang,

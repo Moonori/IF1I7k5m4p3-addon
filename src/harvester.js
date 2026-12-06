@@ -15,6 +15,7 @@ import { getSecret } from './secret.js';
 import {
   isF1Channel, channelPriority, languageOf, tagsOf, probeStream, mapLimited,
 } from './matching.js';
+import { isRecentlyVerified, probeFeed } from './playback-health.js';
 
 function intEnv(name, fallback) {
   const n = Number(process.env[name]);
@@ -41,7 +42,7 @@ const CONFIG = {
 
 // v2 changed probe semantics: 401/429 is "busy" (unknown), and an unprobed
 // feed is no longer assumed alive. Old caches must not be trusted.
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 const DEAD_RECHECK_MS = 15 * 60 * 1000;
 
 const EMPTY_STATE = () => ({
@@ -171,6 +172,11 @@ function saveState() {
   }
 }
 
+/** Persist the shared harvest state after a rolling health update. */
+export function saveHarvestState() {
+  saveState();
+}
+
 let state = loadState();
 let running = null;
 // Persist legacy plaintext migration and the v1 → v2 flag reset immediately.
@@ -212,19 +218,27 @@ export function connectionLimit(portal) {
  * enough to certify the account; the rest of its line-up shares the same slot.
  * A 401/429 means "busy", so it is recorded as unknown, never as dead.
  */
-async function probePortal(portal, hits, previousAlive) {
+export async function probePortal(portal, hits, previousAlive) {
   // Never inherit `alive: true` from an older scan: only the feeds probed in
   // this pass are verified. A recent dead result is reused briefly, then
   // re-probed; everything else is unknown. This also avoids the old v1 cache
   // (which stored 401 as dead) hiding a feed forever.
   const unprobed = (h) => {
     const previous = previousAlive.get(h.url);
-    const freshDead = previous?.alive === false
+    if (!previous) return { alive: null, probedAt: null, detail: null };
+    const freshDead = previous.alive === false
       && previous.probedAt
       && Date.now() - previous.probedAt < DEAD_RECHECK_MS;
-    return freshDead
-      ? { alive: false, probedAt: previous.probedAt }
-      : { alive: null, probedAt: null };
+    if (freshDead) {
+      return { alive: false, probedAt: previous.probedAt, detail: previous.detail };
+    }
+    // Preserve a recent detailed pass (and busy state) across harvests. Only a
+    // later detailed probe should replace it, never an unprobed sibling.
+    return {
+      alive: previous.alive ?? null,
+      probedAt: previous.probedAt ?? null,
+      detail: previous.detail ?? null,
+    };
   };
   if (!CONFIG.probe) return hits.map((h) => ({ ...h, alive: true }));
 
@@ -236,19 +250,31 @@ async function probePortal(portal, hits, previousAlive) {
 
   for (let i = 0; i < hits.length; i += 1) {
     const hit = hits[i];
+    const previous = previousAlive.get(hit.url);
+    if (previous?.alive === true && isRecentlyVerified(previous)) {
+      // Do not re-probe a feed that already has a recent detailed pass.
+      out.push({ ...hit, alive: previous.alive, probedAt: previous.probedAt, detail: previous.detail });
+      continue;
+    }
     if (busy || probed >= budget) {
       out.push({ ...hit, ...unprobed(hit) });
       continue;
     }
-    const result = await probeStream(hit.url);
+    const result = await probeFeed(hit);
     probed += 1;
     if (result.state === 'busy') {
       busy = true;
-      out.push({ ...hit, alive: null, probedAt: null });
+      const previous = previousAlive.get(hit.url);
+      if (previous?.alive === true && isRecentlyVerified(previous)) {
+        // A busy account is not evidence that a recent detailed pass died.
+        out.push({ ...hit, alive: previous.alive, probedAt: previous.probedAt, detail: previous.detail });
+      } else {
+        out.push({ ...hit, alive: null, probedAt: Date.now(), detail: 'busy' });
+      }
       continue;
     }
     if (result.state === 'alive') {
-      out.push({ ...hit, alive: true, probedAt: Date.now() });
+      out.push({ ...hit, alive: true, probedAt: Date.now(), detail: 'ts-ok' });
       if (maxConnections === 1) {
         // One feed is enough to certify this account. The rest of the line-up
         // shares the same slot, so leave it unprobed (unknown) rather than
@@ -259,7 +285,7 @@ async function probePortal(portal, hits, previousAlive) {
         return out;
       }
     } else {
-      out.push({ ...hit, alive: false, probedAt: Date.now() });
+      out.push({ ...hit, alive: false, probedAt: Date.now(), detail: result.status ? `http-${result.status}` : 'dead' });
     }
   }
   return out;
@@ -354,6 +380,7 @@ async function scan() {
         previousAlive.set(h.url, {
           alive: h.alive ?? null,
           probedAt: Number(h.probedAt) || 0,
+          detail: h.detail ?? null,
         });
       }
     }
@@ -398,6 +425,10 @@ async function scan() {
     state.stats.hitsAlive = unique.filter((h) => h.alive).length;
     state.updatedAt = Date.now();
     saveState();
+    // Rolling validation continues in the background after the candidate set is
+    // refreshed. Client requests never wait for the full pass.
+    const { startRollingValidation } = await import('./rolling-validation.js');
+    startRollingValidation().catch((e) => console.error(`[rolling] ${e?.message ?? e}`));
     return state;
   } catch (e) {
     state.lastError = e?.message ?? String(e);

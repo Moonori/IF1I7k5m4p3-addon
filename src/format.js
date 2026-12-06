@@ -6,6 +6,7 @@
 // aliases it to `description`, so sending both breaks its parser).
 
 import { tagsOf } from './matching.js';
+import { isRecentlyVerified } from './playback-health.js';
 
 // TorBox referral link. Used by the configure page promo/counters and by the
 // non-playable status stream that opens it in a browser.
@@ -151,6 +152,19 @@ function scheduleLabel(session) {
   });
 }
 
+/** A short source label: hostname without scheme, port, or final TLD label. */
+export function sourceDomain(url) {
+  try {
+    const host = new URL(String(url)).hostname.replace(/^www\./i, '');
+    if (!host) return null;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return host;
+    const parts = host.split('.');
+    return parts.length > 1 ? parts.slice(0, -1).join('.') : host;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build a plain Stremio stream object: a useful first line (the channel) and a
  * compact second line (language · quality · live/schedule · guide).
@@ -161,18 +175,16 @@ function scheduleLabel(session) {
  */
 export function buildStream(feed, { url, live = false, session = null } = {}) {
   const name = displayName(feed.name);
-  const bits = [];
-  const lang = languageName(feed);
-  if (lang) bits.push(lang);
+  const firstLine = [];
   const quality = qualityLabel(feed.quality);
-  if (quality) bits.push(quality);
-  if (live) bits.push('LIVE');
+  if (quality) firstLine.push(quality);
+  const lang = languageName(feed);
+  if (lang) firstLine.push(lang);
+  if (live) firstLine.push('LIVE');
   else {
     const schedule = scheduleLabel(session);
-    if (schedule) bits.push(schedule);
+    if (schedule) firstLine.push(schedule);
   }
-  if (feed.score >= 1) bits.push('EPG ✓');
-  if (feed.alive === false) bits.push('unverified');
 
   // Xtream's raw .ts endpoint stalls Stremio's live player after a short
   // buffer; its HLS twin plays continuously. Probes still use the .ts URL,
@@ -181,10 +193,21 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
     && typeof url === 'string'
     ? url.replace(/\.ts(?=\?|$)/i, '.m3u8')
     : url;
+  const secondLine = [];
+  if (isRecentlyVerified(feed)) {
+    secondLine.push(`✔️ (${new Date(feed.probedAt).toLocaleTimeString(undefined, {
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    })})`);
+  } else if (feed.detail === 'busy') secondLine.push('busy');
+  else secondLine.push('unverified');
+  const source = sourceDomain(playbackUrl);
+  if (source) secondLine.push(`Source: ${source}`);
+
+  const description = `${firstLine.join(' · ')}\n${secondLine.join(' · ')}`;
 
   return {
     name,
-    description: bits.join(' · '),
+    description,
     url: playbackUrl,
     // These are live HTTP feeds (HLS/MPEG-TS), not MP4/web-ready files.
     // Stremio must use its streaming-player path, not the web player's.
@@ -201,6 +224,18 @@ export function numberStreams(streams) {
     ...stream,
     name: `${index + 1}. ${stream.name}`,
   }));
+}
+
+/**
+ * Non-playable playback tip shown directly below Stream Stats. It opens VLC's
+ * official site and never carries a playable URL, title, or behaviorHints.
+ */
+export function buildVlcStream() {
+  return {
+    name: 'Playback Tip',
+    description: 'Having issues with consistency? Play on VLC for more reliable playback.',
+    externalUrl: 'https://www.videolan.org/vlc/',
+  };
 }
 
 /**
