@@ -405,7 +405,6 @@ function build() {
     epg: document.getElementById('epg').checked,
     maxStreams: Number(document.getElementById('max').value) || 20,
     firstRunWaitMs: Number(document.getElementById('wait').value) || 0,
-    xtreamUrl: '', xtreamUser: '', xtreamPass: '', m3uUrl: '', xmltvUrl: '',
   };
   if (!cfg.autoDiscover) {
     showConfigError('Enable auto-discovery to generate an install link. Turn on “Scan public IPTV portals (Cloud Vault)” in Advanced discovery.', 'auto');

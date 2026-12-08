@@ -13,19 +13,26 @@
 ## Global Constraints
 
 - Harvest stays every 5 minutes; validation resumes in bounded rolling batches and never blocks client requests.
-- One feed per account at a time, at most two accounts in parallel.
-- `alive` expires after 3 hours; `dead` retries after 15 minutes; `busy` retries after 5 minutes.
-- `401`/`429` means `busy`, not dead. HLS requires playlist + real segment; TS requires MPEG-TS bytes.
-- Plain `Name GP` shows only recent detailed passes; if none qualify, it returns only a "No verified streams" status row.
-- All Sources keeps its existing non-dead superset and shows `✓ HH:MM`, `busy`, or `unverified`.
+- Every media-probe path shares one canonical account scheduler: one feed per
+  account at a time and at most two accounts globally.
+- `alive` expires after 30 minutes using `probedAt`; `dead` retries after 15
+  minutes, `busy` after 5 minutes, and `unknown` after about 60 seconds. Retry
+  backoff uses the latest detailed/non-detailed timestamp.
+- `401`/`429` means `busy`, not dead. HLS requires playlist + real MPEG-TS
+  segment; TS requires MPEG-TS sync bytes. Detailed probes use the exact playback URL.
+- Plain `Name GP` shows only recent detailed passes; if none qualify, it returns
+  only Stream Stats and Playback Tip, with a "No verified streams" status message.
+- All Sources keeps its existing non-dead superset and shows `(✅ N mins ago)`,
+  `(✔️ N mins ago)` for a lightweight pass, `(busy)`, or `(unverified)`.
+- `F1_PROBE=0` disables every background media-probe path.
 - No proxying, no day-long health guarantees, no new dependencies.
 
 ## Review Focus
 
 - HLS playlist 200 with segment 401 must not count as alive.
-- A feed verified more than 3 hours ago must not appear in the plain Verified Only list.
+- A feed verified more than 30 minutes ago must not appear in the plain Verified Only list.
 - Two feeds on the same single-slot account must never be probed concurrently.
-- A plain list with no recent verified feeds must be status-only, while All Sources still offers backups.
+- A plain list with no recent verified feeds must contain only Stream Stats and Playback Tip, while All Sources still offers backups.
 - Existing harvest `alive` values must not make an unprobed HLS feed look verified.
 
 ---
@@ -40,7 +47,7 @@
 
 **Interfaces:**
 - Produces: `probePlayback(url: string): Promise<{state: 'alive'|'dead'|'busy'|'unknown', status: number|null, detail: string}>`.
-- Produces: `isRecentlyVerified(feed: {alive?: boolean|null, probedAt?: number|null}, now?: number): boolean` — true only for `alive === true` and `probedAt` within 3 hours.
+- Produces: `isRecentlyVerified(feed: {alive?: boolean|null, probedAt?: number|null}, now?: number): boolean` — true only for `alive === true` and `probedAt` within 30 minutes.
 - Produces: `startRollingValidation(): Promise<void>` — processes the next rolling batch and updates/persists auto hits as `alive`, `probedAt`, and `detail`.
 
 - [ ] **Step 1: Write failing playback-health tests**
@@ -141,10 +148,13 @@ Expected: all tests pass.
 - [ ] **Step 1: Write failing presentation tests**
 
 Cover:
-- Plain mode includes only recent `alive:true` feeds and excludes a pass older than 3 hours.
-- Plain mode with no recent passes returns one status row whose description contains `No verified streams`.
-- All Sources keeps an unverified backup and marks it `unverified`, while a recent pass gets `✓ HH:MM`.
-- The status row itself remains unnumbered and without a playable URL.
+- Plain mode includes only recent `alive:true` feeds and excludes a pass older than 30 minutes.
+- Plain mode with no recent passes returns only Stream Stats and Playback Tip;
+  the status description contains `No verified streams`.
+- All Sources keeps an unverified backup and marks it `(unverified)`, while a
+  recent detailed pass gets `(✅ N mins ago)` and a recent lightweight pass gets
+  `(✔️ N mins ago)` without affecting plain eligibility.
+- Both non-playable rows remain unnumbered and without playable URLs.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -157,18 +167,21 @@ After user health is applied, plain mode filters to `isRecentlyVerified(c)`. Kee
 
 - [ ] **Step 4: Implement health markers in `buildStream`**
 
-For a recent detailed pass, append `✓ HH:MM` using the local `HH:MM` time. For `detail === 'busy'`, append `busy`; otherwise append `unverified`. Preserve `name`, `description`, `url`, and `behaviorHints.notWebReady`.
+For a recent detailed pass, append `(✅ N mins ago)` using `probedAt`. Otherwise,
+a successful lightweight pass within 15 minutes appends `(✔️ N mins ago)` using
+`recheckedAt`. Use `(busy)` and `(unverified)` for the remaining states, with
+singular `1 min ago`. Preserve `name`, `description`, `url`, and `behaviorHints.notWebReady`.
 
 - [ ] **Step 5: Update README**
 
-Document the rolling 5-minute validation cycle, the 3-hour Verified Only window, the empty-state behavior, and the fact that All Sources still includes unverified backups.
+Document the rolling 5-minute validation cycle, the 30-minute Verified Only window, the empty-state behavior, and the fact that All Sources still includes unverified backups.
 
 - [ ] **Step 6: Run the full suite and local endpoint verification**
 
 Run: `npm test`
 Expected: all tests pass.
 
-Restart the local server and verify:
+Run an isolated local runtime smoke check without restarting any existing user server:
 - Plain GP shows only recent verified feeds or `No verified streams`.
 - All Sources shows health markers and retains backups.
 - Catalog, old IDs, HLS URLs, and sequential numbering are unchanged.

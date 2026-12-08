@@ -9,6 +9,7 @@ import { cors } from 'hono/cors';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseConfig } from './config.js';
+import { ALL_CHANNELS_ID, allChannelsMeta } from './all-channels.js';
 import { sessionsInWindow } from './espn.js';
 import { groupSessionsByGrandPrix, grandPrixMeta, parseGrandPrixId } from './grand-prix.js';
 import { sessionMeta } from './meta.js';
@@ -35,7 +36,7 @@ const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 const ANALYTICS_TOKEN = process.env.F1_ANALYTICS_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const HARVEST_REFRESH_CLIENT = readFileSync(new URL('./client/harvest-refresh.js', import.meta.url), 'utf8');
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
@@ -213,9 +214,9 @@ function manifest(base = '', configured = false) {
     idPrefixes: ['f1es'],
     catalogs: [
       { type: 'movie', id: 'f1', name: 'F1 Sessions', extra: search },
-      { type: 'movie', id: 'f1-live', name: 'F1 Live & Upcoming' },
+      { type: 'movie', id: 'f1-channels', name: 'F1 Channels' },
       { type: 'tv', id: 'f1', name: 'F1 Sessions', extra: search },
-      { type: 'tv', id: 'f1-live', name: 'F1 Live & Upcoming' },
+      { type: 'tv', id: 'f1-channels', name: 'F1 Channels' },
     ],
     behaviorHints,
   };
@@ -361,7 +362,7 @@ app.get('/stream/:type/:id', (c) => {
 
 app.get('/:config/manifest.json', (c) => {
   const cfg = parseConfig(c.req.param('config'));
-  if (!cfg) return c.json({ error: 'Invalid config — enable auto-discovery or add an M3U/Xtream source.' }, 400);
+  if (!cfg) return c.json({ error: 'Invalid config — enable auto-discovery.' }, 400);
   return c.json(manifest(publicBase(c), true));
 });
 
@@ -396,31 +397,28 @@ app.get('/:config/stream/:type/:id', (c) => {
 
 async function catalogHandler(c, cfg, type, extra = new URLSearchParams()) {
   if (!cfg) return c.json({ metas: [] });
+  const cat = pathParam(c, 'cat');
+  const logo = logoUrl(publicBase(c));
+
+  // F1 Channels is static and session-independent. Legacy F1 Live URLs remain
+  // valid but empty, and must not fall through to the Grand Prix grouping.
+  if (cat === 'f1-channels') {
+    return c.json({ metas: [allChannelsMeta(type, logo)] }, 200, {
+      'cache-control': 'max-age=60',
+    });
+  }
+  if (cat === 'f1-live') {
+    return c.json({ metas: [] }, 200, { 'cache-control': 'max-age=60' });
+  }
+
   const now = Date.now();
   const from = new Date(now - (cfg.pastHours ?? 6) * 3600e3);
   const to = new Date(now + (cfg.aheadDays ?? 14) * 24 * 3600e3);
   const list = await sessionsInWindow(from, to);
-  const cat = pathParam(c, 'cat');
-  const logo = logoUrl(publicBase(c));
 
   // Stremio sends extras as a path segment (`/catalog/movie/f1/search=abu.json`);
   // plain query strings are accepted too.
   const search = String(extra.get('search') ?? c.req.query('search') ?? '').toLowerCase().trim();
-
-  // F1 Live & Upcoming stays session-based: one item per session in the next
-  // 12 hours, with the original session search fields.
-  if (cat === 'f1-live') {
-    const liveUntil = now + 12 * 3600e3;
-    let sessions = list.filter((s) => s.end.getTime() >= now && s.start.getTime() <= liveUntil);
-    if (search) {
-      sessions = sessions.filter((s) =>
-        `${s.raceName} ${s.shortName} ${s.circuit} ${s.country} ${s.label}`
-          .toLowerCase().includes(search));
-    }
-    return c.json({ metas: sessions.map((s) => sessionMeta(s, type, false, logo)) }, 200, {
-      'cache-control': 'max-age=60',
-    });
-  }
 
   // F1 Sessions shows one Grand Prix per race weekend, plain first and All
   // Sources second. Groups without an ESPN event ID cannot form a valid GP ID.
@@ -448,6 +446,10 @@ async function metaHandler(c, cfg, type) {
   const id = pathParam(c, 'id');
   const logo = logoUrl(publicBase(c));
 
+  if (id === ALL_CHANNELS_ID) {
+    return c.json({ meta: allChannelsMeta(type, logo) }, 200, { 'cache-control': 'max-age=120' });
+  }
+
   // Old session IDs keep their exact response. GP IDs resolve through the same
   // wide schedule window as the stream handler.
   const s = await findSession(id);
@@ -469,12 +471,25 @@ async function streamHandler(c, cfg) {
   const id = pathParam(c, 'id').replace(/:epg:.*$/i, '');
   if (!cfg) return c.json({ streams: [] });
 
-  const parsed = parseGrandPrixId(id);
-  let allSources = parsed?.allSources ?? false;
-  let s = await findSession(id);
-  if (!s && parsed) {
-    const group = await findGrandPrix(parsed.eventId);
-    if (group) s = group.primary;
+  const isAllChannels = id === ALL_CHANNELS_ID;
+  const parsed = isAllChannels ? null : parseGrandPrixId(id);
+  const allSources = isAllChannels || (parsed?.allSources ?? false);
+  let s;
+  if (isAllChannels) {
+    // This static ID has no ESPN identity. A synthetic on-air window preserves
+    // the normal LIVE labels while the all-sources pipeline reads auto feeds.
+    const now = Date.now();
+    s = {
+      id, type: 'Race', label: 'Race', shortName: 'Formula 1', raceName: 'Formula 1', circuit: '',
+      start: new Date(now - 90 * 60 * 1000),
+      end: new Date(now + 90 * 60 * 1000),
+    };
+  } else {
+    s = await findSession(id);
+    if (!s && parsed) {
+      const group = await findGrandPrix(parsed.eventId);
+      if (group) s = group.primary;
+    }
   }
   if (!s) {
     // The schedule can roll over between the catalog and the stream request
@@ -539,7 +554,7 @@ app.onError((err, c) => {
   return c.json({ error: 'internal error' }, 500);
 });
 
-serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info) => {
+serve({ fetch: app.fetch, port: PORT, hostname: HOST }, async (info) => {
   console.log(`F1 Live addon running on http://${info.address}:${info.port}`);
   if (process.env.F1_AUTO_START !== '0') {
     startHarvest().catch((e) => console.error(`[harvest] ${e.message}`));
@@ -556,4 +571,11 @@ serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info) => {
       .catch((e) => console.error(`[scheduler] harvest failed: ${e.message}`));
   }, refreshMs);
   console.log(`[scheduler] Harvest scheduled every ${Math.round(refreshMs / 60000)} minutes`);
+  // Non-detailed rechecks for already verified feeds run every minute so a
+  // T-2 minute session check can happen without waiting for the next harvest.
+  const { runNonDetailedRecheck } = await import('./non-detailed-recheck.js');
+  runNonDetailedRecheck().catch((e) => console.error(`[recheck] ${e?.message ?? e}`));
+  setInterval(() => {
+    runNonDetailedRecheck().catch((e) => console.error(`[recheck] ${e?.message ?? e}`));
+  }, 60 * 1000);
 });

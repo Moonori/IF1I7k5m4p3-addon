@@ -13,11 +13,33 @@ const PORT = 45990;
 const AUTO_PORT = 45993;
 const DIVERSITY_FIXTURE_PORT = 45996;
 const DIVERSITY_PORT = 45997;
+const CHANNELS_PORT = 45995;
+const INVALID_CONFIG_PORT = 45989;
 const LEGACY_PORT = 45999;
 const TMP = path.join(os.tmpdir(), 'f1-addon-tests');
 fs.mkdirSync(TMP, { recursive: true });
 
 function wait(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function encodeRawConfig(config) {
+  return Buffer.from(JSON.stringify(config), 'utf8').toString('base64')
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function runJsonScript(script, env = {}) {
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  const code = await new Promise((resolve) => child.on('exit', resolve));
+  assert.equal(code, 0, `child failed: ${stderr}`);
+  return JSON.parse(stdout);
+}
 
 let passed = 0, failed = 0;
 function test(name, fn) {
@@ -32,7 +54,6 @@ const {
   matchesKeywords, tagsOf, likelyEnglish, languageOf, epgScore, epgLooksLikeF1,
   isF1Channel, channelPriority, probeStream,
 } = await import('../src/matching.js');
-const { parseM3U, parseXMLTV } = await import('../src/sources/m3u.js');
 const { encodeConfig, parseConfig } = await import('../src/config.js');
 const { parseScoreboard } = await import('../src/espn.js');
 const { parseCsvLine, parsePortalCsv, portalFromRow } = await import('../src/catalog/cloudvault.js');
@@ -105,7 +126,7 @@ await test('liveness: probeStream separates busy, dead and alive', async () => {
     await new Promise((r) => server.close(r));
   }
 });
-await test('playback health: HLS needs a segment, TS works, TTL is 3 hours', async () => {
+await test('playback health: HLS needs a segment, TS works, TTL is 30 minutes', async () => {
   const { probePlayback, isRecentlyVerified } = await import('../src/playback-health.js');
   const server = http.createServer((req, res) => {
     if (req.url === '/good.m3u8') {
@@ -133,14 +154,17 @@ await test('playback health: HLS needs a segment, TS works, TTL is 3 hours', asy
       { state: 'alive', status: 200, detail: 'hls-segment-ok' });
     assert.deepEqual(await probePlayback(`${base}/bad.m3u8`),
       { state: 'busy', status: 401, detail: 'http-401' });
-    assert.deepEqual(await probePlayback(`${base}/raw.ts`),
+      assert.deepEqual(await probePlayback(`${base}/raw.ts`),
       { state: 'alive', status: 200, detail: 'ts-ok' });
+    const { playbackProbeUrl } = await import('../src/playback-health.js');
+    assert.equal(playbackProbeUrl({ source: 'auto', url: `${base}/raw.ts` }), `${base}/raw.m3u8`,
+      'harvest source casing must not bypass HLS playback probing');
     const now = Date.now();
     assert.equal(isRecentlyVerified({ alive: true, probedAt: now - 5 * 60e3 }, now), true);
-    assert.equal(isRecentlyVerified({ alive: true, probedAt: now - 31 * 60e3 }, now), true,
-      'a 31-minute-old pass is still inside the 3-hour window');
-    assert.equal(isRecentlyVerified({ alive: true, probedAt: now - (3 * 3600e3 + 1) }, now), false,
-      'a pass older than 3 hours is expired');
+    assert.equal(isRecentlyVerified({ alive: true, probedAt: now - 31 * 60e3 }, now), false,
+      'a 31-minute-old pass is outside the 30-minute window');
+    assert.equal(isRecentlyVerified({ alive: true, probedAt: now - 29 * 60e3 }, now), true,
+      'a 29-minute-old pass is still inside the 30-minute window');
     assert.equal(isRecentlyVerified({ alive: null, probedAt: now - 5 * 60e3 }, now), false);
   } finally {
     await new Promise((r) => server.close(r));
@@ -151,6 +175,12 @@ await test('rolling validation: batches, busy states, and serial per-account pro
   const active = new Map();
   const maxActive = new Map();
   const server = http.createServer((req, res) => {
+    const hls = /^\/live\/([^/]+)\/\d+\.m3u8$/.exec(req.url);
+    if (hls) {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end(`#EXTM3U\n#EXTINF:10,\n${req.url.replace(/\.m3u8$/, '.ts')}\n`);
+      return;
+    }
     const m = /^\/live\/([^/]+)\/\d+\.ts$/.exec(req.url);
     if (m) {
       const account = m[1];
@@ -163,7 +193,7 @@ await test('rolling validation: batches, busy states, and serial per-account pro
       }, 40);
       return;
     }
-    if (req.url === '/busy.ts') {
+    if (req.url === '/busy.m3u8' || req.url === '/busy.ts') {
       res.statusCode = 401;
       res.end('busy');
       return;
@@ -221,8 +251,8 @@ await test('rolling validation: batches, busy states, and serial per-account pro
       'feeds outside the first batch stay unknown');
     assert.equal(afterSecond.filter((h) => h.alive === true).length, 7,
       'the second rolling batch completes this small full pass');
-    assert.equal(afterThird.filter((h) => h.detail === 'busy').length, 1,
-      'a 401 is retained as busy, not dead');
+    assert.equal(afterThird.filter((h) => h.detail === 'http-401').length, 1,
+      'a 401 retains its real detail and busy state, not dead');
     assert.ok(afterThird.every((h) => h.probedAt > 0 && h.detail), 'health detail and timestamp are persisted');
     assert.deepEqual(persisted, afterThird, 'the persisted state file contains the same health records');
     assert.equal(maxActive.get('alpha'), 1, 'alpha feeds must be probed sequentially');
@@ -233,41 +263,12 @@ await test('rolling validation: batches, busy states, and serial per-account pro
     try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
   }
 });
-await test('user health: M3U/Xtream candidates are validated and cached separately', async () => {
-  const { applyUserHealth, validateUserCandidates } = await import('../src/rolling-validation.js');
-  const { isRecentlyVerified } = await import('../src/playback-health.js');
-  let requests = 0;
-  const server = http.createServer((req, res) => {
-    requests += 1;
-    setTimeout(() => {
-      res.setHeader('content-type', 'video/mp2t');
-      res.end(tsBytes());
-    }, 40);
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const candidate = { name: 'Sky Sports F1', source: 'M3U', url: `${base}/user.ts`, alive: null, probedAt: null };
-  try {
-    const first = applyUserHealth([{ ...candidate }]);
-    assert.equal(first[0].alive, null, 'an unchecked user feed starts unknown');
-    assert.equal(isRecentlyVerified(first[0]), false, 'unknown user health is not verified');
-    await new Promise((r) => setTimeout(r, 140));
-    const second = applyUserHealth([{ ...candidate }]);
-    assert.equal(second[0].alive, true, 'background validation updates the next request');
-    assert.ok(second[0].probedAt > 0, 'the cache stores the verification time');
-    assert.equal(second[0].detail, 'ts-ok');
-    assert.equal(isRecentlyVerified(second[0]), true, 'a recent pass counts as verified');
-    const before = requests;
-    const auto = { name: 'Sky Sports F1', source: 'Auto', url: `${base}/auto.ts`, alive: null, probedAt: null };
-    applyUserHealth([auto]);
-    await new Promise((r) => setTimeout(r, 80));
-    assert.equal(requests, before, 'auto harvest feeds are not sent through the user-health cache');
-    await validateUserCandidates([{ ...candidate, alive: null, probedAt: null }]);
-    const fresh = applyUserHealth([{ ...candidate }]);
-    assert.ok(isRecentlyVerified(fresh[0]), 'explicit validation also populates the user cache');
-  } finally {
-    await new Promise((r) => server.close(r));
-  }
+await test('auto-only rolling validation: user-health exports are gone', async () => {
+  const rolling = await import('../src/rolling-validation.js');
+  assert.equal(rolling.applyUserHealth, undefined);
+  assert.equal(rolling.validateUserCandidates, undefined);
+  assert.equal(typeof rolling.startRollingValidation, 'function');
+  assert.equal(typeof rolling.isDueForValidation, 'function');
 });
 await test('verified only: plain keeps fresh feeds and All Sources shows health', async () => {
   const harvestFile = path.join(TMP, 'harvest-verified-only.json');
@@ -281,7 +282,7 @@ await test('verified only: plain keeps fresh feeds and All Sources shows health'
     version: 3, updatedAt: now, stats: {}, portals: [],
     hits: [
       hit('fresh', true, now - 5 * 60e3, 'ts-ok'),
-      hit('stale', true, now - 4 * 3600e3, 'ts-ok'),
+      { ...hit('stale', true, now - 31 * 60e3, 'ts-ok'), recheckedAt: now - 60e3 },
       hit('unknown', null, null, null),
       hit('dead', false, now - 60e3, 'http-404'),
     ],
@@ -310,11 +311,13 @@ await test('verified only: plain keeps fresh feeds and All Sources shows health'
     const plainReal = plain.filter((s) => s.url);
     assert.equal(plainReal.length, 1, 'plain keeps only the recent detailed pass');
     assert.match(plainReal[0].name, /fresh/);
-    assert.match(plainReal[0].description, /HD · English · LIVE\n✔️ \(\d{2}:\d{2}\) · Source: 127\.0\.0\.1/);
+    assert.match(plainReal[0].description, /HD · English · LIVE\n\(✅ \d+ mins? ago\) · Source: 127\.0\.0\.1/);
     const allReal = all.filter((s) => s.url);
     assert.equal(allReal.length, 3, 'All Sources keeps fresh, stale, and unknown backups');
-    assert.match(allReal.find((s) => s.name.includes('stale')).description, /unverified · Source: 127\.0\.0\.1/);
-    assert.match(allReal.find((s) => s.name.includes('unknown')).description, /unverified · Source: 127\.0\.0\.1/);
+    assert.match(allReal.find((s) => s.name.includes('stale')).description, /\(✔️ 1 min ago\) · Source: 127\.0\.0\.1/,
+      'a lightweight marker never makes the stale detailed pass eligible for plain Verified Only');
+    assert.match(allReal.find((s) => s.name.includes('fresh')).description, /\(✅ \d+ mins? ago\) · Source: 127\.0\.0\.1/);
+    assert.match(allReal.find((s) => s.name.includes('unknown')).description, /\(unverified\) · Source: 127\.0\.0\.1/);
     assert.equal(all[0].name, '📊 Stream Stats');
     assert.equal(all[0].url, undefined);
     assert.equal(all[1].name, 'Playback Tip');
@@ -440,10 +443,12 @@ await test('harvest merge: unprobed siblings keep recent rolling health', async 
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const recent = Date.now() - 5 * 60e3;
+  const rechecked = Date.now() - 60e3;
+  const busyRechecked = Date.now() - 6 * 60e3;
   const previousAlive = new Map([
-    [`${base}/busy.ts`, { alive: true, probedAt: recent, detail: 'ts-ok' }],
-    [`${base}/live/u/p/2.ts`, { alive: true, probedAt: recent, detail: 'ts-ok' }],
-    [`${base}/live/u/p/3.ts`, { alive: null, probedAt: recent, detail: 'busy' }],
+    [`${base}/busy.ts`, { alive: true, probedAt: recent, recheckedAt: rechecked, detail: 'ts-ok' }],
+    [`${base}/live/u/p/2.ts`, { alive: true, probedAt: recent, recheckedAt: rechecked, detail: 'ts-ok' }],
+    [`${base}/live/u/p/3.ts`, { alive: null, probedAt: recent, recheckedAt: busyRechecked, detail: 'busy' }],
   ]);
   const hits = [
     { url: `${base}/busy.ts`, alive: null, probedAt: null },
@@ -454,19 +459,23 @@ await test('harvest merge: unprobed siblings keep recent rolling health', async 
     const out = await probePortal({ url: base, username: 'u', maxConnections: '1' }, hits, previousAlive);
     assert.equal(out[0].alive, true, 'a busy probe must not erase a recent detailed pass');
     assert.equal(out[0].probedAt, recent, 'the busy result keeps the original verification time');
-    assert.equal(out[0].detail, 'ts-ok', 'the busy result keeps the detailed evidence');
+    assert.equal(out[0].detail, 'ts-ok', 'a recent pass is retained without another probe');
+    assert.equal(out[0].recheckedAt, rechecked, 'the recent-pass branch preserves recheck history');
     assert.equal(out[1].alive, true, 'a recent detailed pass is not erased by a later harvest');
     assert.equal(out[1].probedAt, recent, 'the original verification timestamp survives');
     assert.equal(out[1].detail, 'ts-ok', 'the detailed evidence survives');
-    assert.equal(out[2].detail, 'busy', 'a recent busy result survives too');
+    assert.equal(out[1].recheckedAt, rechecked, 'the unprobed-sibling branch preserves recheck history');
+    assert.equal(out[2].detail, 'http-401', 'a reachable busy probe retains its real detail');
     assert.equal(out[2].alive, null, 'busy remains unknown rather than dead');
+    assert.equal(out[2].recheckedAt, busyRechecked, 'the busy branch preserves recheck history');
     assert.equal(requests, 1, 'recent passes are skipped, while the unknown busy feed is retried');
   } finally {
     await new Promise((r) => server.close(r));
   }
 });
-await test('user health: overlapping requests share probes and respect backoff', async () => {
-  const { applyUserHealth } = await import('../src/rolling-validation.js');
+await test('auto rolling validation: overlapping passes stay serial and respect backoff', async () => {
+  const { startRollingValidation } = await import('../src/rolling-validation.js');
+  const { getHits } = await import('../src/harvester.js');
   let active = 0;
   let maxActive = 0;
   let requests = 0;
@@ -475,29 +484,39 @@ await test('user health: overlapping requests share probes and respect backoff',
     active += 1;
     maxActive = Math.max(maxActive, active);
     setTimeout(() => {
-      res.setHeader('content-type', 'video/mp2t');
-      res.end(tsBytes());
+      if (req.url.endsWith('.m3u8')) {
+        res.setHeader('content-type', 'application/x-mpegurl');
+        res.end('#EXTM3U\n#EXTINF:10,\n/segment.ts\n');
+      } else {
+        res.setHeader('content-type', 'video/mp2t');
+        res.end(tsBytes());
+      }
       active -= 1;
     }, 60);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const candidate = { name: 'Sky Sports F1', source: 'M3U', url: `${base}/user.ts`, alive: null, probedAt: null };
+  const candidate = {
+    name: 'Sky Sports F1', source: 'auto', url: `${base}/live/alpha/p/user.ts`, alive: null, probedAt: null,
+    portal: { url: base, username: 'alpha', maxConnections: '1' },
+  };
   try {
-    applyUserHealth([candidate]);
-    applyUserHealth([{ ...candidate }]);
-    await new Promise((r) => setTimeout(r, 220));
-    assert.equal(requests, 1, 'overlapping plain requests must share one probe');
-    assert.equal(maxActive, 1, 'one account is never probed concurrently');
-    const cached = applyUserHealth([{ ...candidate }]);
-    assert.equal(cached[0].alive, true, 'the second caller sees the completed pass');
+    getHits().splice(0, getHits().length, candidate);
+    const first = startRollingValidation();
+    const second = startRollingValidation();
+    assert.equal(first, second, 'overlapping rolling passes share the in-flight promise');
+    await Promise.all([first, second]);
+    assert.equal(requests, 2, 'the queued pass sees fresh health and does not repeat the HLS probe');
+    assert.equal(maxActive, 1, 'one auto account is never probed concurrently');
+    assert.equal(candidate.alive, true, 'the completed rolling pass updates auto health');
     const before = requests;
-    applyUserHealth([{
-      name: 'Sky Sports F1', source: 'M3U', url: `${base}/dead.ts`,
+    getHits().splice(0, getHits().length, candidate, {
+      name: 'Sky Sports F1', source: 'auto', url: `${base}/live/alpha/p/dead.ts`,
       alive: false, probedAt: Date.now(), detail: 'http-404',
-    }]);
-    await new Promise((r) => setTimeout(r, 100));
-    assert.equal(requests, before, 'a dead feed is not retried inside 15 minutes');
+      portal: { url: base, username: 'alpha', maxConnections: '1' },
+    });
+    await startRollingValidation();
+    assert.equal(requests, before, 'a dead auto feed is not retried inside 15 minutes');
   } finally {
     await new Promise((r) => server.close(r));
   }
@@ -507,6 +526,11 @@ await test('rolling validation: a harvest during a run cannot orphan health upda
   const { getHits } = await import('../src/harvester.js');
   const server = http.createServer((req, res) => {
     setTimeout(() => {
+      if (req.url.endsWith('.m3u8')) {
+        res.setHeader('content-type', 'application/x-mpegurl');
+        res.end('#EXTM3U\n#EXTINF:10,\n/segment.ts\n');
+        return;
+      }
       res.setHeader('content-type', 'video/mp2t');
       res.end(tsBytes());
     }, 60);
@@ -568,38 +592,52 @@ await test('playback health: extensionless master variants and oversized playlis
     await new Promise((r) => server.close(r));
   }
 });
-await test('user health: disjoint accounts share the global two-worker pool and merge pending URLs', async () => {
-  const { validateUserCandidates } = await import('../src/rolling-validation.js');
+await test('probe scheduler: disjoint auto accounts share two slots and drain pending work', async () => {
+  const { canonicalAccountKey, scheduleProbe } = await import('../src/probe-scheduler.js');
   let active = 0;
   let maxActive = 0;
+  const activeByAccount = new Map();
+  const maxByAccount = new Map();
   const requests = [];
   const server = http.createServer((req, res) => {
+    const account = req.url.split('/')[1];
     requests.push(req.url);
     active += 1;
     maxActive = Math.max(maxActive, active);
+    activeByAccount.set(account, (activeByAccount.get(account) ?? 0) + 1);
+    maxByAccount.set(account, Math.max(maxByAccount.get(account) ?? 0, activeByAccount.get(account)));
     setTimeout(() => {
       res.setHeader('content-type', 'video/mp2t');
       res.end(tsBytes());
       active -= 1;
+      activeByAccount.set(account, activeByAccount.get(account) - 1);
     }, 50);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const candidate = (account, id) => ({
-    name: `Sky Sports F1 ${id}`, source: 'M3U', m3uUrl: `http://${account}.test/list.m3u`,
+    name: `Sky Sports F1 ${id}`, source: 'auto',
     url: `${base}/${account}/${id}.ts`, alive: null, probedAt: null,
+    portal: { url: base, username: account, maxConnections: '1' },
   });
+  const run = (account, id) => {
+    const feed = candidate(account, id);
+    return scheduleProbe(canonicalAccountKey(feed), () => probeStream(feed.url));
+  };
   try {
-    const first = validateUserCandidates([candidate('alpha', 1)]);
-    const second = validateUserCandidates([candidate('beta', 2)]);
-    await Promise.all([first, second]);
+    await Promise.all([
+      run('alpha', 1),
+      run('beta', 2),
+      run('alpha', 3),
+      run('gamma', 4),
+    ]);
     assert.ok(maxActive <= 2, `global probe concurrency must not exceed two accounts, got ${maxActive}`);
-    const third = validateUserCandidates([candidate('alpha', 1)]);
-    const fourth = validateUserCandidates([candidate('alpha', 3)]);
-    await Promise.all([third, fourth]);
-    const unique = new Set(requests);
-    assert.equal(unique.size, 3, 'pending URLs are merged rather than probed twice');
-    assert.ok(requests.some((url) => url.endsWith('/alpha/3.ts')), 'a URL added during an active run is not dropped');
+    for (const [account, maximum] of maxByAccount) {
+      assert.equal(maximum, 1, `${account} must remain serialized`);
+    }
+    assert.equal(new Set(requests).size, 4, 'every queued auto probe drains exactly once');
+    assert.ok(requests.some((url) => url.endsWith('/alpha/3.ts')), 'same-account pending work is not dropped');
+    assert.ok(requests.some((url) => url.endsWith('/gamma/4.ts')), 'the saturated third account eventually runs');
   } finally {
     await new Promise((r) => server.close(r));
   }
@@ -608,6 +646,11 @@ await test('rolling validation: full pass uses total account hits for batch sizi
   const { startRollingValidation } = await import('../src/rolling-validation.js');
   const { getHits } = await import('../src/harvester.js');
   const server = http.createServer((req, res) => {
+    if (req.url.endsWith('.m3u8')) {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXTINF:10,\n/segment.ts\n');
+      return;
+    }
     res.setHeader('content-type', 'video/mp2t');
     res.end(tsBytes());
   });
@@ -630,6 +673,788 @@ await test('rolling validation: full pass uses total account hits for batch sizi
     await new Promise((r) => server.close(r));
   }
 });
+await test('non-detailed recheck: verified feeds are checked every 15 minutes and at T-2', async () => {
+  const { runNonDetailedRecheck } = await import('../src/non-detailed-recheck.js');
+  const { getHits } = await import('../src/harvester.js');
+  const now = Date.now();
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const hit = {
+    id: 'verified', name: 'Sky Sports F1', source: 'auto', alive: true, probedAt: now - 3600e3,
+    detail: 'ts-ok', recheckedAt: now - 16 * 60e3,
+    url: `${base}/verified.ts`, lang: 'en', quality: 'HD', priority: 100,
+    portal: { url: base, username: 'u', maxConnections: '1' }, streamId: 1,
+  };
+  try {
+    getHits().splice(0, getHits().length, hit);
+    await runNonDetailedRecheck();
+    assert.equal(requests, 1, 'a feed older than 15 minutes is rechecked');
+    assert.ok(hit.recheckedAt > now, 'the recheck timestamp is refreshed');
+    assert.equal(hit.probedAt, now - 3600e3, 'a valid same-pass recheck preserves detailed verification');
+    assert.match(buildStream(hit, { url: hit.url, live: true }).description, /\(✔️ 0 mins ago\)/,
+      'a valid same-pass lightweight success retains its All Sources marker');
+    await runNonDetailedRecheck();
+    assert.equal(requests, 1, 'a fresh recheck is not repeated immediately');
+    hit.recheckedAt = now - 16 * 60e3;
+    await runNonDetailedRecheck({ start: new Date(now + 90e3), id: 'next-race' });
+    assert.equal(requests, 2, 'the T-2 minute session check runs once');
+    await runNonDetailedRecheck({ start: new Date(now + 90e3), id: 'next-race' });
+    assert.equal(requests, 2, 'the same T-2 check is not repeated');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+await test('non-detailed recheck: a failed recheck marks the feed dead', async () => {
+  const { runNonDetailedRecheck } = await import('../src/non-detailed-recheck.js');
+  const { getHits } = await import('../src/harvester.js');
+  const now = Date.now();
+  const server = http.createServer((req, res) => {
+    res.statusCode = 404;
+    res.end('missing');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const hit = {
+    id: 'verified', name: 'Sky Sports F1', source: 'auto', alive: true, probedAt: now - 16 * 60e3,
+    detail: 'ts-ok', recheckedAt: now - 16 * 60e3,
+    url: `${base}/dead.ts`, lang: 'en', quality: 'HD', priority: 100,
+    portal: { url: base, username: 'u', maxConnections: '1' }, streamId: 1,
+  };
+  try {
+    getHits().splice(0, getHits().length, hit);
+    await runNonDetailedRecheck();
+    assert.equal(hit.alive, false, 'a failed recheck removes the feed from Verified Only');
+    assert.equal(hit.detail, 'http-404', 'the dead reason is retained');
+    assert.equal(hit.probedAt, now - 16 * 60e3, 'a failed recheck never changes the detailed timestamp');
+    const { isDueForValidation } = await import('../src/rolling-validation.js');
+    assert.equal(isDueForValidation(hit, hit.recheckedAt + 14 * 60e3), false);
+    assert.equal(isDueForValidation(hit, hit.recheckedAt + 15 * 60e3), true);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+await test('non-detailed recheck: stale success cannot resurrect a newer rolling-dead pass', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const harvestFile = path.join(TMP, 'harvest-recheck-rolling-dead-race.json');
+  try {
+    const result = await runJsonScript(`
+      import { getHits } from ${JSON.stringify(entry('harvester.js'))};
+      import { startRollingValidation } from ${JSON.stringify(entry('rolling-validation.js'))};
+      import { runNonDetailedRecheck } from ${JSON.stringify(entry('non-detailed-recheck.js'))};
+      import { isRecentlyVerified } from ${JSON.stringify(entry('playback-health.js'))};
+      import { findSessionStreams } from ${JSON.stringify(entry('session-streams.js'))};
+      const now = Date.now();
+      const originalProbedAt = now - 31 * 60e3;
+      const originalRecheckedAt = now - 16 * 60e3;
+      const media = [];
+      let releaseRolling;
+      let rollingStartedResolve;
+      const rollingStarted = new Promise((resolve) => { rollingStartedResolve = resolve; });
+      const ts = Buffer.alloc(188 * 4);
+      for (let i = 0; i < ts.length; i += 188) ts[i] = 0x47;
+      globalThis.fetch = async (url) => {
+        const value = String(url);
+        media.push(value);
+        if (value.endsWith('.m3u8')) {
+          rollingStartedResolve();
+          await new Promise((resolve) => { releaseRolling = resolve; });
+          return new Response('missing', { status: 404 });
+        }
+        return new Response(ts, { status: 200, headers: { 'content-type': 'video/mp2t' } });
+      };
+      const hit = {
+        id: 'race', name: 'Sky Sports F1', source: 'auto', alive: true,
+        probedAt: originalProbedAt, recheckedAt: originalRecheckedAt, detail: 'hls-segment-ok',
+        url: 'http://race.test/live/u/p/1.ts', lang: 'en', quality: 'HD', priority: 100,
+        portal: { url: 'http://race.test', username: 'u', maxConnections: '1' }, streamId: 1,
+      };
+      getHits().splice(0, getHits().length, hit);
+      const rolling = startRollingValidation();
+      await rollingStarted;
+      const recheck = runNonDetailedRecheck({ start: new Date(now + 3600e3), id: 'not-imminent' });
+      releaseRolling();
+      await Promise.all([rolling, recheck]);
+      const current = getHits().find((item) => item.url === hit.url);
+      const session = {
+        shortName: 'Test GP', raceName: 'Test Grand Prix', circuit: 'Test Circuit',
+        label: 'Race', type: 'Race', start: new Date(now - 3600e3), end: new Date(now + 3600e3),
+      };
+      const plain = await findSessionStreams({
+        autoDiscover: true, englishOnly: false, probe: false, epg: false, maxStreams: 20, firstRunWaitMs: 0,
+      }, session, { fast: true });
+      process.stdout.write(JSON.stringify({
+        current, originalProbedAt, originalRecheckedAt, media,
+        recentlyVerified: isRecentlyVerified(current),
+        playable: plain.filter((stream) => stream.url).map((stream) => stream.url),
+      }));
+    `, { F1_HARVEST_FILE: harvestFile, F1_REFRESH_MS: '600000' });
+    assert.ok(result.current.probedAt > result.originalProbedAt, 'the rolling detailed dead result is newer');
+    assert.equal(result.current.detail, 'http-404');
+    assert.equal(result.current.alive, false, 'late lightweight success cannot resurrect detailed death');
+    assert.equal(result.current.recheckedAt, result.originalRecheckedAt,
+      'a stale lightweight result cannot overwrite the newer detailed pass');
+    assert.equal(result.recentlyVerified, false, 'the dead feed is not recently verified');
+    assert.deepEqual(result.playable, [], 'plain Verified Only exposes no playable row for the dead feed');
+  } finally {
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+  }
+});
+await test('probe scheduler: saturated work drains and rejection does not wedge later work', async () => {
+  const { scheduleProbe } = await import('../src/probe-scheduler.js');
+  const events = [];
+  let releaseA;
+  let rejectB;
+  const firstA = scheduleProbe('account-a', () => new Promise((resolve) => {
+    events.push('a1');
+    releaseA = resolve;
+  }));
+  const failedB = scheduleProbe('account-b', () => new Promise((_, reject) => {
+    events.push('b1');
+    rejectB = reject;
+  }));
+  const queuedC = scheduleProbe('account-c', async () => { events.push('c1'); });
+  const queuedA = scheduleProbe('account-a', async () => { events.push('a2'); });
+  await wait(20);
+  assert.deepEqual([...events].sort(), ['a1', 'b1'], 'the third account waits for a global slot');
+  releaseA();
+  rejectB(new Error('injected probe failure'));
+  const settled = await Promise.allSettled([firstA, failedB, queuedC, queuedA]);
+  assert.deepEqual(settled.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled', 'fulfilled']);
+  assert.ok(events.includes('c1'), 'the third account eventually runs');
+  assert.ok(events.includes('a2'), 'work queued behind an active account is not dropped');
+});
+
+await test('probe scheduler: rolling, recheck, and cached auto probes share canonical account limits', async () => {
+  const { startRollingValidation } = await import('../src/rolling-validation.js');
+  const { canonicalAccountKey, scheduleProbe } = await import('../src/probe-scheduler.js');
+  const { runNonDetailedRecheck } = await import('../src/non-detailed-recheck.js');
+  const { getHits } = await import('../src/harvester.js');
+  const activeByAccount = new Map();
+  const maxByAccount = new Map();
+  const requests = [];
+  let activeGlobal = 0;
+  let maxGlobal = 0;
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://fixture.test');
+    const live = /^\/live\/([^/]+)\//.exec(parsed.pathname);
+    const account = live?.[1] ?? parsed.searchParams.get('account') ?? 'unknown';
+    requests.push(parsed.pathname + parsed.search);
+    activeGlobal += 1;
+    maxGlobal = Math.max(maxGlobal, activeGlobal);
+    activeByAccount.set(account, (activeByAccount.get(account) ?? 0) + 1);
+    maxByAccount.set(account, Math.max(maxByAccount.get(account) ?? 0, activeByAccount.get(account)));
+    setTimeout(() => {
+      if (parsed.pathname.endsWith('.m3u8')) {
+        res.setHeader('content-type', 'application/x-mpegurl');
+        res.end(`#EXTM3U\n#EXTINF:10,\n/segment.ts?account=${account}\n`);
+      } else {
+        res.setHeader('content-type', 'video/mp2t');
+        res.end(tsBytes());
+      }
+      activeGlobal -= 1;
+      activeByAccount.set(account, activeByAccount.get(account) - 1);
+    }, 45);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const now = Date.now();
+  const hit = (account, id) => ({
+    id: `${account}-${id}`, name: `Sky Sports F1 ${id}`, source: 'aUtO', alive: null, probedAt: null,
+    url: `${base}/live/${account}/p/${id}.ts`, lang: 'en', quality: 'HD', priority: 100,
+    portal: { url: base, username: account, maxConnections: '2' }, streamId: id,
+  });
+  const alpha = hit('alpha', 1);
+  const beta = {
+    // Rolling retains this recent pass, leaving the same pass for the recheck.
+    ...hit('beta', 2), alive: true, probedAt: now - 16 * 60e3,
+    recheckedAt: now - 16 * 60e3, detail: 'ts-ok',
+  };
+  const gamma = hit('gamma', 3);
+  const oldBetaRecheck = beta.recheckedAt;
+  try {
+    getHits().splice(0, getHits().length, alpha, beta, gamma);
+    const rolling = startRollingValidation();
+    const cachedAuto = {
+      name: 'Sky Sports F1 cached', source: 'auto', alive: null, probedAt: null,
+      url: `${base}/live/alpha/p/cached.ts`,
+    };
+    const equivalentAuto = scheduleProbe(canonicalAccountKey(cachedAuto), () => probeStream(cachedAuto.url));
+    const recheck = runNonDetailedRecheck({ start: new Date(now + 3600e3), id: 'not-imminent' });
+    await Promise.all([rolling, equivalentAuto, recheck]);
+    assert.ok(requests.some((url) => url.includes('/live/gamma/')), 'rolling work drains while another account is saturated');
+    assert.ok(requests.some((url) => url.includes('/live/alpha/p/1.m3u8')), 'rolling probes actual auto HLS playback');
+    assert.ok(requests.some((url) => url.includes('/live/alpha/p/cached.ts')), 'a cached auto URL without portal metadata joins its canonical account');
+    assert.ok(requests.some((url) => url.includes('/live/beta/p/2.ts')), 'recheck uses the original URL');
+    assert.ok(beta.recheckedAt > oldBetaRecheck, 'the overlapping recheck still updates state');
+    assert.ok(maxGlobal <= 2, `at most two accounts may probe globally, got ${maxGlobal}`);
+    for (const [account, maximum] of maxByAccount) {
+      assert.equal(maximum, 1, `${account} must stay serialized across every probe path`);
+    }
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await test('probe scheduler: queued harvest reads health current at execution time', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const harvestFile = path.join(TMP, 'harvest-queued-health.json');
+  const catalogFile = path.join(TMP, 'catalog-queued-health.json');
+  const now = Date.now();
+  const url = 'http://queued-health.test/live/u/p/1.ts';
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 3, updatedAt: now - 30 * 60e3, stats: {}, portals: [],
+    hits: [{
+      id: 'one', name: 'Sky Sports F1', source: 'auto', alive: false,
+      probedAt: now - 30 * 60e3, recheckedAt: now - 30 * 60e3, detail: 'http-404',
+      url, portal: { url: 'http://queued-health.test', username: 'u', password: 'p', maxConnections: '1' }, streamId: 1,
+    }],
+  }), 'utf8');
+  fs.writeFileSync(catalogFile, JSON.stringify([
+    { url: 'http://queued-health.test', username: 'u', password: 'p' },
+  ]), 'utf8');
+  try {
+    const result = await runJsonScript(`
+      const { startRollingValidation } = await import(${JSON.stringify(entry('rolling-validation.js'))});
+      const { startHarvest, getHits } = await import(${JSON.stringify(entry('harvester.js'))});
+      const media = [];
+      let releaseFirst;
+      let firstStartedResolve;
+      let catalogScannedResolve;
+      const firstStarted = new Promise((resolve) => { firstStartedResolve = resolve; });
+      const catalogScanned = new Promise((resolve) => { catalogScannedResolve = resolve; });
+      const ts = Buffer.alloc(188 * 4);
+      for (let i = 0; i < ts.length; i += 188) ts[i] = 0x47;
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('player_api.php')) {
+          const action = new URL(url).searchParams.get('action');
+          if (action === 'get_live_streams') {
+            catalogScannedResolve();
+            return Response.json([{ stream_id: 1, name: 'Sky Sports F1', container_extension: 'ts' }]);
+          }
+          return Response.json({ user_info: { auth: 1, status: 'Active', username: 'u', max_connections: '1' } });
+        }
+        if (url.endsWith('.m3u8')) {
+          media.push(url);
+          if (media.length === 1) {
+            firstStartedResolve();
+            await new Promise((resolve) => { releaseFirst = resolve; });
+          }
+          const response = new Response('#EXTM3U\\n#EXTINF:10,\\n/segment.ts\\n', {
+            status: 200, headers: { 'content-type': 'application/x-mpegurl' },
+          });
+          Object.defineProperty(response, 'url', { value: url });
+          return response;
+        }
+        return new Response(ts, { status: 200, headers: { 'content-type': 'video/mp2t' } });
+      };
+      const rolling = startRollingValidation();
+      await firstStarted;
+      const harvesting = startHarvest({ force: true });
+      await catalogScanned;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releaseFirst();
+      await Promise.all([rolling, harvesting]);
+      process.stdout.write(JSON.stringify({ media, hit: getHits()[0] }));
+    `, {
+      F1_HARVEST_FILE: harvestFile,
+      F1_CATALOG_FILE: catalogFile,
+      F1_TARGET_PORTALS: '1',
+      F1_REFRESH_MS: '600000',
+    });
+    assert.equal(result.media.length, 1, 'harvest must not re-probe a pass completed while it was queued');
+    assert.equal(result.hit.alive, true, JSON.stringify(result));
+    assert.equal(result.hit.detail, 'hls-segment-ok');
+  } finally {
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+    try { fs.unlinkSync(catalogFile); } catch { /* first run */ }
+  }
+});
+
+await test('harvest merge: rolling health survives until sibling accounts drain', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const harvestFile = path.join(TMP, 'harvest-sibling-drain.json');
+  const catalogFile = path.join(TMP, 'catalog-sibling-drain.json');
+  const now = Date.now();
+  const hit = (account) => ({
+    id: account, name: 'Sky Sports F1', source: 'auto', alive: false,
+    probedAt: now - 30 * 60e3, recheckedAt: now - 30 * 60e3, detail: 'http-404',
+    url: `http://sibling.test/live/${account}/p/1.ts`,
+    portal: { url: 'http://sibling.test', username: account, password: 'p', maxConnections: '2' }, streamId: 1,
+  });
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 3, updatedAt: now - 30 * 60e3, stats: {}, portals: [], hits: [hit('a'), hit('b')],
+  }), 'utf8');
+  fs.writeFileSync(catalogFile, JSON.stringify([
+    { url: 'http://sibling.test', username: 'a', password: 'p' },
+    { url: 'http://sibling.test', username: 'b', password: 'p' },
+  ]), 'utf8');
+  try {
+    const result = await runJsonScript(`
+      const { startRollingValidation } = await import(${JSON.stringify(entry('rolling-validation.js'))});
+      const { startHarvest, getHits } = await import(${JSON.stringify(entry('harvester.js'))});
+      const media = [];
+      let releaseB;
+      let firstAResolve;
+      let secondAFinishedResolve;
+      const firstA = new Promise((resolve) => { firstAResolve = resolve; });
+      const secondAFinished = new Promise((resolve) => { secondAFinishedResolve = resolve; });
+      const ts = Buffer.alloc(188 * 4);
+      for (let i = 0; i < ts.length; i += 188) ts[i] = 0x47;
+      let aSegments = 0;
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('player_api.php')) {
+          const action = new URL(url).searchParams.get('action');
+          if (action === 'get_live_streams') {
+            return Response.json([{ stream_id: 1, name: 'Sky Sports F1', container_extension: 'ts' }]);
+          }
+          const username = new URL(url).searchParams.get('username');
+          return Response.json({ user_info: { auth: 1, status: 'Active', username, max_connections: '2' } });
+        }
+        if (url.endsWith('.m3u8')) {
+          const account = new URL(url).pathname.split('/')[2];
+          media.push({ url, at: Date.now() });
+          if (account === 'a' && media.filter((item) => item.url.includes('/a/')).length === 1) firstAResolve();
+          if (account === 'b' && media.filter((item) => item.url.includes('/b/')).length === 1) {
+            await new Promise((resolve) => { releaseB = resolve; });
+          }
+          const response = new Response('#EXTM3U\\n#EXTINF:10,\\n/segment.ts?account=' + account + '\\n', {
+            status: 200, headers: { 'content-type': 'application/x-mpegurl' },
+          });
+          Object.defineProperty(response, 'url', { value: url });
+          return response;
+        }
+        if (new URL(url).searchParams.get('account') === 'a') {
+          aSegments += 1;
+          if (aSegments === 2) secondAFinishedResolve();
+        }
+        return new Response(ts, { status: 200, headers: { 'content-type': 'video/mp2t' } });
+      };
+      const harvesting = startHarvest({ force: true });
+      await firstA;
+      const rolling = startRollingValidation();
+      await secondAFinished;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const rollingAAt = getHits().find((hit) => hit.url.includes('/a/')).probedAt;
+      releaseB();
+      await Promise.all([harvesting, rolling]);
+      process.stdout.write(JSON.stringify({ media, rollingAAt, hit: getHits().find((hit) => hit.url.includes('/a/')) }));
+    `, {
+      F1_HARVEST_FILE: harvestFile,
+      F1_CATALOG_FILE: catalogFile,
+      F1_TARGET_PORTALS: '2',
+      F1_REFRESH_MS: '600000',
+    });
+    assert.equal(result.media.filter((item) => item.url.includes('/a/')).length, 2);
+    assert.equal(result.hit.alive, true);
+    assert.equal(result.hit.probedAt, result.rollingAAt,
+      'final harvest assignment must not overwrite a rolling pass finished while its sibling drained');
+  } finally {
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+    try { fs.unlinkSync(catalogFile); } catch { /* first run */ }
+  }
+});
+
+await test('harvest probing: raw auto hits validate HLS playback and retain real detail', async () => {
+  const { probePortal } = await import('../src/harvester.js');
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === '/raw.m3u8') {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXTINF:10,\n/bad-segment.ts\n');
+      return;
+    }
+    if (req.url === '/good.m3u8') {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXTINF:10,\n/good-segment.ts\n');
+      return;
+    }
+    if (req.url === '/bad-segment.ts') {
+      res.setHeader('content-type', 'video/mp4');
+      res.end('not an MPEG-TS segment');
+      return;
+    }
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const hits = [
+    { name: 'Sky Sports F1 raw', source: 'auto', url: `${base}/raw.ts`, alive: null },
+    { name: 'Sky Sports F1 good', source: 'Auto', url: `${base}/good.ts`, alive: null },
+  ];
+  try {
+    const out = await probePortal({ url: base, username: 'u', maxConnections: '2' }, hits, new Map());
+    assert.equal(out[0].alive, null, 'a working TS twin must not verify broken HLS playback');
+    assert.equal(out[0].detail, 'bad-segment');
+    assert.equal(out[1].alive, true);
+    assert.equal(out[1].detail, 'hls-segment-ok', 'harvest retains the detailed probe result');
+    assert.ok(!requests.includes('/raw.ts'), 'the raw TS endpoint is not used to certify auto HLS playback');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await test('harvest probing: timeout and non-TS evidence stay unknown with a 60-second retry', async () => {
+  const { probePortal } = await import('../src/harvester.js');
+  const { isRecentlyVerified } = await import('../src/playback-health.js');
+  const { isDueForValidation } = await import('../src/rolling-validation.js');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/timeout') {
+      req.socket.destroy();
+      return;
+    }
+    res.setHeader('content-type', 'video/mp4');
+    res.end('not mpeg ts');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const out = await probePortal({ url: base, username: 'u', maxConnections: '2' }, [
+      { name: 'Sky Sports F1 timeout', source: 'auto', url: `${base}/timeout`, alive: null },
+      { name: 'Sky Sports F1 invalid', source: 'auto', url: `${base}/not-ts`, alive: null },
+    ], new Map());
+    assert.deepEqual(out.map((h) => h.alive), [null, null], 'inconclusive media is never confirmed dead');
+    assert.deepEqual(out.map((h) => h.detail), ['timeout', 'bad-ts']);
+    assert.ok(out.every((h) => h.probedAt > 0 && !isRecentlyVerified(h)));
+    assert.equal(isDueForValidation(out[1], out[1].probedAt + 30e3), false);
+    assert.equal(isDueForValidation(out[1], out[1].probedAt + 61e3), true);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await test('non-detailed recheck: fresh detailed timing and busy retry use the right timestamps', async () => {
+  const { runNonDetailedRecheck } = await import('../src/non-detailed-recheck.js');
+  const { getHits } = await import('../src/harvester.js');
+  const { isDueForValidation } = await import('../src/rolling-validation.js');
+  const now = Date.now();
+  let status = 200;
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    res.statusCode = status;
+    if (status !== 200) { res.end('busy'); return; }
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const hit = {
+    id: 'fresh-detailed', name: 'Sky Sports F1', source: 'auto', alive: true,
+    probedAt: now - 5 * 60e3, recheckedAt: now - 16 * 60e3, detail: 'ts-ok', url: `${base}/fresh.ts`,
+    portal: { url: base, username: 'fresh', maxConnections: '1' },
+  };
+  try {
+    getHits().splice(0, getHits().length, hit);
+    await runNonDetailedRecheck({ start: new Date(now + 3600e3) });
+    assert.equal(requests, 0, 'a new detailed pass waits 15 minutes from probedAt');
+    hit.probedAt = now - 16 * 60e3;
+    await runNonDetailedRecheck({ start: new Date(now + 3600e3) });
+    assert.equal(requests, 1);
+    assert.equal(hit.probedAt, now - 16 * 60e3, 'a lightweight pass never extends detailed verification');
+    status = 401;
+    hit.recheckedAt = now - 16 * 60e3;
+    await runNonDetailedRecheck({ start: new Date(now + 3600e3) });
+    assert.equal(requests, 2, 'a fresh detailed feed has a reachable busy transition');
+    assert.equal(hit.alive, null);
+    assert.equal(hit.detail, 'busy');
+    assert.equal(hit.probedAt, now - 16 * 60e3, 'busy does not rewrite the detailed timestamp');
+    assert.equal(isDueForValidation(hit, hit.recheckedAt + 4 * 60e3), false);
+    assert.equal(isDueForValidation(hit, hit.recheckedAt + 5 * 60e3), true);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await test('non-detailed recheck: automatic T-2 discovery unions due and fresh feeds', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const result = await runJsonScript(`
+    import { getHits } from ${JSON.stringify(entry('harvester.js'))};
+    import { runNonDetailedRecheck } from ${JSON.stringify(entry('non-detailed-recheck.js'))};
+    const now = Date.now();
+    const start = new Date(now + 90e3);
+    const media = [];
+    const ts = Buffer.alloc(188 * 4);
+    for (let i = 0; i < ts.length; i += 188) ts[i] = 0x47;
+    globalThis.fetch = async (url) => {
+      const value = String(url);
+      if (value.includes('site.api.espn.com')) {
+        return new Response(JSON.stringify({ events: [{
+          id: 'automatic-t2', name: 'Test Grand Prix', shortName: 'Test GP',
+          competitions: [{ id: 'race', type: { abbreviation: 'Race' }, startDate: start.toISOString(), endDate: new Date(start.getTime() + 7200e3).toISOString() }],
+        }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      media.push(value);
+      return new Response(ts, { status: 200, headers: { 'content-type': 'video/mp2t' } });
+    };
+    const hit = (id, recheckedAt, probedAt = now - 5 * 60e3) => ({
+      id, name: 'Sky Sports F1', source: 'auto', alive: true, probedAt,
+      recheckedAt, detail: 'ts-ok', url: 'http://media.test/' + id + '.ts',
+      portal: { url: 'http://media.test', username: id },
+    });
+    getHits().splice(0, getHits().length,
+      hit('due', now - 16 * 60e3, now - 16 * 60e3), hit('fresh', now - 5 * 60e3));
+    await runNonDetailedRecheck();
+    await runNonDetailedRecheck();
+    process.stdout.write(JSON.stringify({ media }));
+  `, { F1_HARVEST_FILE: path.join(TMP, 'harvest-automatic-t2.json'), F1_REFRESH_MS: '600000' });
+  assert.deepEqual(result.media.map((url) => new URL(url).pathname).sort(), ['/due.ts', '/fresh.ts'],
+    'automatic discovery adds imminent-session feeds even when routine due work exists, then deduplicates an immediate repeat');
+});
+
+await test('non-detailed recheck: T-2 intent survives an active run', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const result = await runJsonScript(`
+    import { getHits } from ${JSON.stringify(entry('harvester.js'))};
+    import { runNonDetailedRecheck } from ${JSON.stringify(entry('non-detailed-recheck.js'))};
+    const now = Date.now();
+    let clock = now;
+    Date.now = () => clock;
+    const media = [];
+    let releaseFirst;
+    let firstStarted;
+    const started = new Promise((resolve) => { firstStarted = resolve; });
+    const ts = Buffer.alloc(188 * 4);
+    for (let i = 0; i < ts.length; i += 188) ts[i] = 0x47;
+    globalThis.fetch = async (url) => {
+      const value = String(url);
+      if (value.includes('site.api.espn.com')) {
+        return new Response(JSON.stringify({ events: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      media.push(value);
+      if (media.length === 1) {
+        firstStarted();
+        await new Promise((resolve) => { releaseFirst = resolve; });
+      }
+      return new Response(ts, { status: 200, headers: { 'content-type': 'video/mp2t' } });
+    };
+    const hit = (id, recheckedAt, probedAt = now - 5 * 60e3) => ({
+      id, name: 'Sky Sports F1', source: 'auto', alive: true, probedAt,
+      recheckedAt, detail: 'ts-ok', url: 'http://queued.test/' + id + '.ts',
+      portal: { url: 'http://queued.test', username: id },
+    });
+    getHits().splice(0, getHits().length,
+      hit('active', now - 16 * 60e3, now - 16 * 60e3), hit('imminent', now - 5 * 60e3));
+    const first = runNonDetailedRecheck({ start: new Date(now + 3600e3) });
+    await started;
+    const second = runNonDetailedRecheck({ start: new Date(now + 90e3), id: 'queued-t2' });
+    const repeated = runNonDetailedRecheck({ start: new Date(now + 90e3), id: 'queued-t2' });
+    clock = now + 91e3;
+    releaseFirst();
+    await Promise.all([first, second, repeated]);
+    process.stdout.write(JSON.stringify({ media }));
+  `, { F1_HARVEST_FILE: path.join(TMP, 'harvest-queued-t2.json'), F1_REFRESH_MS: '600000' });
+  assert.deepEqual(result.media.map((url) => new URL(url).pathname).sort(), ['/active.ts', '/imminent.ts'],
+    'T-2 queued 90 seconds before start still runs once after start, without a duplicate media check');
+});
+
+await test('non-detailed recheck: queued routine discovery uses submission-time T-2', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const result = await runJsonScript(`
+    import { getHits } from ${JSON.stringify(entry('harvester.js'))};
+    import { runNonDetailedRecheck } from ${JSON.stringify(entry('non-detailed-recheck.js'))};
+    const now = Date.now();
+    let clock = now;
+    Date.now = () => clock;
+    const start = new Date(now + 90e3);
+    const media = [];
+    let releaseFirst;
+    let firstStarted;
+    const started = new Promise((resolve) => { firstStarted = resolve; });
+    const ts = Buffer.alloc(188 * 4);
+    for (let i = 0; i < ts.length; i += 188) ts[i] = 0x47;
+    globalThis.fetch = async (url) => {
+      const value = String(url);
+      if (value.includes('site.api.espn.com')) {
+        return new Response(JSON.stringify({ events: [{
+          id: 'queued-automatic-t2', name: 'Test Grand Prix', shortName: 'Test GP',
+          competitions: [{ id: 'race', type: { abbreviation: 'Race' }, startDate: start.toISOString(), endDate: new Date(start.getTime() + 7200e3).toISOString() }],
+        }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      media.push(value);
+      if (media.length === 1) {
+        firstStarted();
+        await new Promise((resolve) => { releaseFirst = resolve; });
+      }
+      return new Response(ts, { status: 200, headers: { 'content-type': 'video/mp2t' } });
+    };
+    const hit = (id, recheckedAt, probedAt = now - 5 * 60e3) => ({
+      id, name: 'Sky Sports F1', source: 'auto', alive: true, probedAt,
+      recheckedAt, detail: 'ts-ok', url: 'http://queued-auto.test/' + id + '.ts',
+      portal: { url: 'http://queued-auto.test', username: id },
+    });
+    getHits().splice(0, getHits().length,
+      hit('active', now - 16 * 60e3, now - 16 * 60e3), hit('imminent', now - 5 * 60e3));
+    const first = runNonDetailedRecheck({ start: new Date(now + 3600e3) });
+    await started;
+    const second = runNonDetailedRecheck();
+    clock = now + 91e3;
+    releaseFirst();
+    await Promise.all([first, second]);
+    process.stdout.write(JSON.stringify({ media }));
+  `, { F1_HARVEST_FILE: path.join(TMP, 'harvest-queued-automatic-t2.json'), F1_REFRESH_MS: '600000' });
+  assert.deepEqual(result.media.map((url) => new URL(url).pathname).sort(), ['/active.ts', '/imminent.ts'],
+    'a routine invocation queued inside T-2 discovers the session even when execution starts after session start');
+});
+
+await test('probe disable: F1_PROBE=0 blocks every background media-probe path', async () => {
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
+  const harvestFile = path.join(TMP, 'harvest-probe-disabled.json');
+  const now = Date.now();
+  fs.writeFileSync(harvestFile, JSON.stringify({ version: 3, updatedAt: now, stats: {}, portals: [], hits: [{
+    id: 'cached', name: 'Sky Sports F1', source: 'auto', alive: true, probedAt: now - 5 * 60e3,
+    recheckedAt: now - 16 * 60e3, detail: 'ts-ok', url: 'http://disabled.test/cached.ts',
+    portal: { url: 'http://disabled.test', username: 'cached' },
+  }] }), 'utf8');
+  try {
+    const result = await runJsonScript(`
+      let requests = 0;
+      globalThis.fetch = async () => { requests += 1; throw new Error('media request while disabled'); };
+      const harvester = await import(${JSON.stringify(entry('harvester.js'))});
+      const rolling = await import(${JSON.stringify(entry('rolling-validation.js'))});
+      const { runNonDetailedRecheck } = await import(${JSON.stringify(entry('non-detailed-recheck.js'))});
+      const before = harvester.getHits()[0].probedAt;
+      await rolling.startRollingValidation();
+      await runNonDetailedRecheck({ start: new Date(Date.now() + 90e3) });
+      const harvested = await harvester.probePortal(
+        { url: 'http://disabled.test', username: 'new', maxConnections: '1' },
+        [{ source: 'auto', url: 'http://disabled.test/new.ts', alive: null }],
+        new Map(),
+      );
+      process.stdout.write(JSON.stringify({ requests, before, after: harvester.getHits()[0].probedAt, harvested }));
+    `, { F1_HARVEST_FILE: harvestFile, F1_PROBE: '0', F1_REFRESH_MS: '600000' });
+    assert.equal(result.requests, 0);
+    assert.equal(result.after, result.before, 'disabled probing cannot create a new detailed pass');
+    assert.equal(result.harvested[0].alive, null);
+    assert.equal(result.harvested[0].probedAt, null);
+  } finally {
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+  }
+});
+
+await test('playback health: redirected master, variant, and segment resolve relative URLs', async () => {
+  const { probePlayback } = await import('../src/playback-health.js');
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === '/start.m3u8') {
+      res.writeHead(302, { location: '/nested/master/main.m3u8' });
+      res.end();
+      return;
+    }
+    if (req.url === '/nested/master/main.m3u8') {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n../variant/start.m3u8\n');
+      return;
+    }
+    if (req.url === '/nested/variant/start.m3u8') {
+      res.writeHead(302, { location: '/final/media/index.m3u8' });
+      res.end();
+      return;
+    }
+    if (req.url === '/final/media/index.m3u8') {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXTINF:10,\nsegments/live.ts\n');
+      return;
+    }
+    if (req.url === '/final/media/segments/live.ts') {
+      res.writeHead(302, { location: '/real/segment.ts' });
+      res.end();
+      return;
+    }
+    if (req.url === '/real/segment.ts') {
+      res.setHeader('content-type', 'video/mp2t');
+      res.end(tsBytes());
+      return;
+    }
+    res.statusCode = 404;
+    res.end('missing');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.deepEqual(await probePlayback(`${base}/start.m3u8`),
+      { state: 'alive', status: 200, detail: 'hls-segment-ok' });
+    assert.ok(requests.includes('/nested/variant/start.m3u8'));
+    assert.ok(requests.includes('/final/media/segments/live.ts'));
+    assert.ok(requests.includes('/real/segment.ts'));
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await test('stream markers: detailed wins, lightweight is bracketed, and one minute is singular', () => {
+  const now = Date.now();
+  const base = { name: 'Sky Sports F1', source: 'M3U', alive: true };
+  const detailed = buildStream(
+    { ...base, probedAt: now - 60e3, recheckedAt: now, detail: 'ts-ok' },
+    { url: 'http://example.test/live.ts', live: true },
+  );
+  assert.match(detailed.description, /\(✅ 1 min ago\)/);
+  const lightweight = buildStream(
+    { ...base, probedAt: now - 31 * 60e3, recheckedAt: now - 60e3, detail: 'ts-ok' },
+    { url: 'http://example.test/live.ts', live: true },
+  );
+  assert.match(lightweight.description, /\(✔️ 1 min ago\)/);
+  assert.doesNotMatch(lightweight.description, /✅/);
+  const busy = buildStream(
+    { ...base, alive: null, probedAt: now, detail: 'http-401' },
+    { url: 'http://example.test/live.ts', live: true },
+  );
+  assert.match(busy.description, /\(busy\)/);
+});
+
+await test('harvest merge: latest dead recheck and recheckedAt survive merge and reload', async () => {
+  const { probePortal } = await import('../src/harvester.js');
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    res.statusCode = 404;
+    res.end('missing');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const now = Date.now();
+  const url = `${base}/dead`;
+  const previous = {
+    alive: false, probedAt: now - 30 * 60e3, recheckedAt: now - 2 * 60e3, detail: 'dead',
+  };
+  try {
+    const [merged] = await probePortal(
+      { url: base, username: 'u', maxConnections: '1' },
+      [{ name: 'Sky Sports F1', source: 'auto', url, alive: null }],
+      new Map([[url, previous]]),
+    );
+    assert.equal(requests, 0, 'a recent non-detailed dead result delays detailed retry');
+    assert.equal(merged.probedAt, previous.probedAt, 'the detailed timestamp remains unchanged');
+    assert.equal(merged.recheckedAt, previous.recheckedAt);
+    const harvestFile = path.join(TMP, 'harvest-recheck-reload.json');
+    fs.writeFileSync(harvestFile, JSON.stringify({ version: 3, updatedAt: now, stats: {}, portals: [], hits: [merged] }), 'utf8');
+    try {
+      const entry = pathToFileURL(path.join(process.cwd(), 'src', 'harvester.js')).href;
+      const reloaded = await runJsonScript(`
+        import { getHits } from ${JSON.stringify(entry)};
+        process.stdout.write(JSON.stringify(getHits()[0]));
+      `, { F1_HARVEST_FILE: harvestFile, F1_REFRESH_MS: '600000' });
+      assert.equal(reloaded.recheckedAt, previous.recheckedAt);
+      assert.equal(reloaded.probedAt, previous.probedAt);
+    } finally {
+      try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+    }
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
 await test('tagsOf parses name tags', () => {
   assert.deepEqual(tagsOf('EN: Sky Sports F1 HD'), { number: null, lang: 'EN', quality: 'HD' });
   assert.deepEqual(tagsOf('beIN SPORTS 2 AR FHD'), { number: '2', lang: 'AR', quality: 'FHD' });
@@ -919,6 +1744,9 @@ await test('configure renderer: inline client script parses as JavaScript', asyn
   assert.ok(end > start, 'inline client script has a closing tag');
   const source = html.slice(start + startMarker.length, end);
   assert.ok(source.trim(), 'inline client script is not empty');
+  for (const key of ['m3uUrl', 'xmltvUrl', 'xtreamUrl', 'xtreamUser', 'xtreamPass']) {
+    assert.ok(!source.includes(key), `configure payload must not assign removed key ${key}`);
+  }
   assert.match(source, /const path = '\/' \+ b64url\(JSON\.stringify\(cfg\)\) \+ '\/manifest\.json'/,
     'default and custom installs should share the same full encoded config URL');
   assert.doesNotThrow(() => new vm.Script(source), 'client script must compile in the browser');
@@ -990,14 +1818,14 @@ await test('analytics renderer: footer aligns first baselines and groups metadat
   assert.doesNotMatch(footerRule, /justify-content:\s*space-between/);
   assert.match(navRule, /margin-left:\s*auto/);
 });
-await test('release: package metadata and server agree on v0.7.0', () => {
+await test('release: package metadata and server agree on v0.7.1', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
   const server = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
-  assert.equal(pkg.version, '0.7.0');
-  assert.equal(lock.version, '0.7.0');
-  assert.equal(lock.packages[''].version, '0.7.0');
-  assert.match(server, /const VERSION = '0\.7\.0';/);
+  assert.equal(pkg.version, '0.7.1');
+  assert.equal(lock.version, '0.7.1');
+  assert.equal(lock.packages[''].version, '0.7.1');
+  assert.match(server, /const VERSION = '0\.7\.1';/);
 });
 
 // ── unit: catalog parsing ──
@@ -1112,55 +1940,44 @@ await test('fetchPaste preserves raw conversions and never fetches lookalike hos
   ], 'only validated URLs and intended raw conversions should be requested');
 });
 
-// ── unit: M3U / XMLTV ──
-await test('M3U parser', () => {
-  const ch = parseM3U([
-    '#EXTM3U',
-    '#EXTINF:-1 tvg-id="skyf1.uk" tvg-name="Sky F1" tvg-logo="http://l.png" group-title="Sports",EN: Sky Sports F1 HD',
-    'http://stream.example.com/skyf1.m3u8',
-    '#EXTINF:-1 tvg-id="bein2" group-title="Sports",beIN SPORTS 2 AR FHD',
-    'http://stream.example.com/bein2.ts',
-  ].join('\n'));
-  assert.equal(ch.length, 2);
-  assert.equal(ch[0].name, 'EN: Sky Sports F1 HD');
-  assert.equal(ch[0].tvgId, 'skyf1.uk');
-  assert.equal(ch[1].url, 'http://stream.example.com/bein2.ts');
-});
-await test('XMLTV parser (times, CDATA, lang)', () => {
-  const xml = `<?xml version="1.0"?>
-<tv>
-  <programme start="20261206130000 +0000" stop="20261206160000 +0000" channel="skyf1.uk">
-    <title lang="en">Formula 1: Qatar Grand Prix Race</title>
-    <desc lang="en"><![CDATA[Live from Lusail]]></desc>
-  </programme>
-</tv>`;
-  const p = parseXMLTV(xml);
-  assert.equal(p.length, 1);
-  assert.equal(p[0].channel, 'skyf1.uk');
-  assert.equal(p[0].start.toISOString(), '2026-12-06T13:00:00.000Z');
-  assert.equal(p[0].title, 'Formula 1: Qatar Grand Prix Race');
-  assert.equal(p[0].desc, 'Live from Lusail');
-  assert.equal(p[0].lang, 'en');
-});
-
-// ── unit: config ──
-await test('config encode/parse round trip', () => {
-  const cfg = {
-    autoDiscover: true, redditCatalog: false, englishOnly: true, strictEnglish: false,
-    epg: true, probe: false, maxStreams: 12, firstRunWaitMs: 0,
-    pastHours: 6, aheadDays: 14,
-    xtreamUrl: 'http://p:8080', xtreamUser: 'u1', xtreamPass: 'pw', m3uUrl: '', xmltvUrl: '',
+// ── unit: auto-only config ──
+await test('auto-only config: legacy user-source keys are inert', () => {
+  const legacySources = {
+    m3uUrl: 'http://127.0.0.1:45991/list.m3u',
+    xmltvUrl: 'http://127.0.0.1:45991/guide.xml',
+    xtreamUrl: 'http://127.0.0.1:45991',
+    xtreamUser: 'legacy-user',
+    xtreamPass: 'legacy-pass',
   };
-  const back = parseConfig(encodeConfig(cfg));
-  assert.equal(back.xtreamUrl, 'http://p:8080');
-  assert.equal(back.xtreamUser, 'u1');
-  assert.equal(back.probe, false);
-  assert.equal(back.maxStreams, 12);
+  const legacy = parseConfig(encodeRawConfig({ autoDiscover: true, ...legacySources }));
+  assert.ok(legacy, 'auto-discovery keeps a legacy config usable');
+  for (const key of Object.keys(legacySources)) {
+    assert.equal(Object.hasOwn(legacy, key), false, `${key} must be ignored, not parsed`);
+  }
+  assert.equal(
+    parseConfig(encodeRawConfig({ autoDiscover: false, ...legacySources })),
+    null,
+    'removed sources cannot make an auto-discovery-disabled config valid',
+  );
+
+  const supported = {
+    autoDiscover: true,
+    redditCatalog: true,
+    englishOnly: false,
+    strictEnglish: true,
+    epg: false,
+    probe: false,
+    maxStreams: 12,
+    firstRunWaitMs: 9000,
+    pastHours: 48,
+    aheadDays: 21,
+  };
+  assert.deepEqual(parseConfig(encodeConfig(supported)), supported,
+    'every supported auto setting still round-trips');
 });
-await test('config: default works, auto-off without a source is invalid', () => {
-  assert.ok(parseConfig(null));
-  assert.equal(parseConfig(encodeConfig({ autoDiscover: false })), null);
-  assert.ok(parseConfig(encodeConfig({ autoDiscover: false, m3uUrl: 'http://x/y.m3u' })));
+await test('config: default works and auto-off is invalid', () => {
+  assert.equal(parseConfig(null).autoDiscover, true);
+  assert.equal(parseConfig(encodeRawConfig({ autoDiscover: false })), null);
 });
 
 // ── unit: instance secret ──
@@ -1182,22 +1999,23 @@ await test('buildStream: channel name + detail line, TS marked notWebReady', () 
   );
   assert.deepEqual(Object.keys(s).sort(), ['behaviorHints', 'description', 'name', 'url']);
   assert.equal(s.name, 'Sky Sports F1');
-  assert.equal(s.description, '1080p · English · LIVE\nunverified · Source: example');
+  assert.equal(s.description, '1080p · English · LIVE\n(unverified) · Source: example');
   assert.deepEqual(s.behaviorHints, { notWebReady: true });
   assert.equal(s.title, undefined, 'title must not be sent');
 });
-await test('buildStream: auto and Xtream TS feeds play through HLS', () => {
-  const auto = buildStream(
-    { name: 'Sky Sports F1', source: 'Auto' },
-    { url: 'http://portal/live/u/p/1.ts', live: true },
-  );
+await test('playback URLs: only auto TS feeds use HLS', async () => {
+  const { playbackProbeUrl } = await import('../src/playback-health.js');
+  const autoFeed = { name: 'Sky Sports F1', source: 'aUtO', url: 'http://portal/live/u/p/1.ts' };
+  const auto = buildStream(autoFeed, { url: autoFeed.url, live: true });
   assert.equal(auto.url, 'http://portal/live/u/p/1.m3u8');
-  assert.match(auto.description, /unverified · Source: portal/);
-  const xtream = buildStream(
-    { name: 'Sky Sports F1', source: 'Xtream' },
-    { url: 'http://portal/live/u/p/2.ts', live: true },
-  );
-  assert.equal(xtream.url, 'http://portal/live/u/p/2.m3u8');
+  assert.equal(playbackProbeUrl(autoFeed), 'http://portal/live/u/p/1.m3u8');
+  assert.match(auto.description, /\(unverified\) · Source: portal/);
+
+  const xtreamFeed = { name: 'Sky Sports F1', source: 'Xtream', url: 'http://portal/live/u/p/2.ts' };
+  const xtream = buildStream(xtreamFeed, { url: xtreamFeed.url, live: true });
+  assert.equal(xtream.url, xtreamFeed.url, 'user-Xtream playback rewriting is removed');
+  assert.equal(playbackProbeUrl(xtreamFeed), xtreamFeed.url, 'user-Xtream probe rewriting is removed');
+
   const existingHls = buildStream(
     { name: 'Sky Sports F1', source: 'Auto' },
     { url: 'http://portal/live/u/p/3.m3u8', live: true },
@@ -1207,7 +2025,7 @@ await test('buildStream: auto and Xtream TS feeds play through HLS', () => {
     { name: 'Sky Sports F1', source: 'M3U' },
     { url: 'http://example/sky.ts', live: true },
   );
-  assert.equal(m3u.url, 'http://example/sky.ts', 'user M3U URLs must not be rewritten');
+  assert.equal(m3u.url, 'http://example/sky.ts', 'non-auto URLs must not be rewritten');
 });
 await test('buildStream: source domain strips scheme, TLD, and port', async () => {
   const { sourceDomain } = await import('../src/format.js');
@@ -1426,6 +2244,30 @@ await test('grand prix: IDs and metas distinguish plain from all sources', async
     'a TV channel stays live even when its programme is upcoming');
 });
 
+await test('all channels: static meta shares artwork and uses live TV behavior', async () => {
+  const { ALL_CHANNELS_ID, allChannelsMeta } = await import('../src/all-channels.js');
+  assert.equal(ALL_CHANNELS_ID, 'f1esall-channels');
+  const movie = allChannelsMeta('movie', 'logo.png');
+  const tv = allChannelsMeta('tv', 'logo.png');
+  assert.equal(allChannelsMeta().type, 'movie');
+  for (const meta of [movie, tv]) {
+    assert.equal(meta.id, 'f1esall-channels');
+    assert.equal(meta.name, 'F1 - All Channels');
+    assert.equal(meta.poster, 'logo.png');
+    assert.equal(meta.background, 'logo.png');
+    assert.equal(meta.logo, 'logo.png');
+    assert.deepEqual(meta.genres, ['Sport', 'Motorsport']);
+    assert.equal(meta.videos, undefined);
+    assert.equal(meta.description, 'All F1 links');
+  }
+  assert.equal(movie.type, 'movie');
+  assert.equal(movie.posterShape, 'landscape');
+  assert.equal(movie.behaviorHints, undefined);
+  assert.equal(tv.type, 'tv');
+  assert.equal(tv.posterShape, 'square');
+  assert.deepEqual(tv.behaviorHints, { isLive: true, hasScheduledVideos: false });
+});
+
 // ── helpers ──
 function tsBytes() {
   const buf = Buffer.alloc(564, 0);
@@ -1458,35 +2300,248 @@ async function waitForStatus(base, predicate, timeoutMs = 30000) {
   throw new Error('timed out waiting for addon status');
 }
 
-// ── end-to-end: BYO M3U ──
-await test('end-to-end: manifest → catalog → meta → stream (M3U)', async () => {
+// ── end-to-end: static All Channels needs no ESPN session ──
+await test('all channels: exact auto URL union without a session', async () => {
+  const harvestFile = path.join(TMP, 'harvest-all-channels.json');
+  const espnRequests = path.join(TMP, 'all-channels-espn-requests.log');
+  const origin = `http://127.0.0.1:${CHANNELS_PORT}`;
+  const now = Date.now();
+  const hit = (id, { alive = true, probedAt = now, recheckedAt = null, detail = 'ts-ok' } = {}) => ({
+    id,
+    name: `EN: Sky Sports F1 ${id} HD`,
+    url: `http://streams.example.test/live/u/p/${id}.ts`,
+    source: 'auto',
+    alive,
+    probedAt,
+    recheckedAt,
+    detail,
+    lang: 'en',
+    quality: 'HD',
+    priority: 100,
+    portal: { url: 'http://streams.example.test', username: 'u', maxConnections: '1' },
+    streamId: id,
+  });
+  const hits = [
+    hit('recent-a'),
+    hit('recent-b'),
+    hit('recent-c'),
+    hit('stale', { probedAt: now - 31 * 60e3, recheckedAt: now - 60e3 }),
+    hit('unknown', { alive: null, probedAt: null, detail: null }),
+    hit('dead', { alive: false, probedAt: now - 60e3, detail: 'http-404' }),
+  ];
+  const writeHarvest = (records) => fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 3,
+    updatedAt: Date.now(),
+    stats: { hitsFound: records.length, hitsAlive: records.filter((h) => h.alive === true).length },
+    portals: [],
+    hits: records,
+  }), 'utf8');
+  writeHarvest(hits);
+  fs.writeFileSync(espnRequests, '', 'utf8');
+
+  const cfg = encodeConfig({
+    autoDiscover: true,
+    englishOnly: false,
+    epg: false,
+    probe: false,
+    maxStreams: 2,
+    firstRunWaitMs: 0,
+    pastHours: 72,
+  });
+  const serverEntry = pathToFileURL(path.join(process.cwd(), 'src', 'server.js')).href;
+  const bootstrap = `
+    import fs from 'node:fs';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input?.url ?? input);
+      if (url.startsWith('https://site.api.espn.com/')) {
+        fs.appendFileSync(${JSON.stringify(espnRequests)}, 'request\\n');
+        return new Response(JSON.stringify({ events: [] }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      return originalFetch(input, init);
+    };
+    await import(${JSON.stringify(serverEntry)});
+  `;
+  const launch = () => {
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', bootstrap], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PORT: String(CHANNELS_PORT),
+        F1_AUTO_START: '0',
+        F1_ANALYTICS: '0',
+        F1_PROBE: '0',
+        F1_REFRESH_MS: '600000',
+        F1_HARVEST_FILE: harvestFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let logs = '';
+    child.stdout.on('data', (d) => { logs += d; });
+    child.stderr.on('data', (d) => { logs += d; });
+    return { child, logs: () => logs };
+  };
+  const stop = async (child) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    child.kill();
+    await exited;
+  };
+  const playableUrls = (response) => response.streams.filter((s) => s.url).map((s) => s.url);
+  const base = `${origin}/${cfg}`;
+
+  let server = launch();
+  try {
+    await waitForStatus(origin, (s) => s.hits === hits.length, 10000);
+    const man = await (await fetch(`${base}/manifest.json`)).json();
+    assert.equal(man.catalogs.length, 4);
+    for (const type of ['movie', 'tv']) {
+      assert.ok(man.catalogs.some((x) => x.type === type && x.id === 'f1' && x.name === 'F1 Sessions'));
+      assert.ok(man.catalogs.some((x) => x.type === type && x.id === 'f1-channels' && x.name === 'F1 Channels'));
+    }
+    assert.ok(!man.catalogs.some((x) => x.id === 'f1-live'), 'legacy F1 Live declaration must be removed');
+
+    const catalogMetas = {};
+    for (const type of ['movie', 'tv']) {
+      const response = await fetch(`${base}/catalog/${type}/f1-channels.json`);
+      assert.equal(response.status, 200);
+      const catalog = await response.json();
+      assert.equal(catalog.metas.length, 1);
+      const meta = catalog.metas[0];
+      assert.equal(meta.id, 'f1esall-channels');
+      assert.equal(meta.type, type);
+      assert.equal(meta.name, 'F1 - All Channels');
+      assert.equal(meta.poster, `${origin}/logo.png`);
+      assert.equal(meta.background, `${origin}/logo.png`);
+      assert.equal(meta.logo, `${origin}/logo.png`);
+      assert.equal(meta.videos, undefined);
+      catalogMetas[type] = meta;
+
+      const direct = await fetch(`${base}/meta/${type}/f1esall-channels.json`);
+      assert.equal(direct.status, 200);
+      assert.deepEqual((await direct.json()).meta, meta, 'direct meta must match the static catalog meta');
+
+      const legacy = await fetch(`${base}/catalog/${type}/f1-live.json`);
+      assert.equal(legacy.status, 200);
+      assert.deepEqual(await legacy.json(), { metas: [] });
+    }
+    assert.deepEqual(catalogMetas.tv.behaviorHints, { isLive: true, hasScheduledVideos: false });
+    assert.equal(catalogMetas.movie.behaviorHints, undefined);
+
+    const movieStreamsResponse = await fetch(`${base}/stream/movie/f1esall-channels.json`);
+    const tvStreamsResponse = await fetch(`${base}/stream/tv/f1esall-channels.json`);
+    assert.equal(movieStreamsResponse.status, 200);
+    assert.equal(tvStreamsResponse.status, 200);
+    const movieStreams = await movieStreamsResponse.json();
+    const tvStreams = await tvStreamsResponse.json();
+    assert.equal(fs.readFileSync(espnRequests, 'utf8'), '',
+      'All Channels catalog, meta, and streams must not perform an ESPN lookup');
+    assert.equal(movieStreams.streams[0].name, '📊 Stream Stats');
+    assert.equal(movieStreams.streams[1].name, 'Playback Tip');
+    assert.deepEqual(playableUrls(tvStreams), playableUrls(movieStreams));
+
+    const gpAll = await (await fetch(`${base}/stream/movie/f1es999999999-all.json`)).json();
+    const plain = await (await fetch(`${base}/stream/movie/f1es999999999.json`)).json();
+    assert.ok(fs.readFileSync(espnRequests, 'utf8').length > 0,
+      'the comparison GP fixture proves ESPN was available only as an empty schedule');
+    const channelUrls = playableUrls(movieStreams);
+    const gpAllUrls = playableUrls(gpAll);
+    const plainUrls = playableUrls(plain);
+    assert.deepEqual(channelUrls, gpAllUrls, 'All Channels and GP All Sources must share the exact URL union');
+    assert.equal(plainUrls.length, 2, 'Plain GP still honors maxStreams');
+    assert.ok(plainUrls.every((url) => channelUrls.includes(url)), 'every Plain GP URL must be included');
+
+    const expectedUrls = hits
+      .filter((h) => h.alive !== false)
+      .map((h) => h.url.replace(/\.ts$/, '.m3u8'))
+      .sort();
+    assert.deepEqual([...channelUrls].sort(), expectedUrls,
+      'recent, stale, unknown, and cap-overflow feeds remain; dead feeds do not');
+    assert.ok(channelUrls.every((url) => url.endsWith('.m3u8')), 'direct auto HLS playback URLs are preserved');
+    assert.ok(!channelUrls.some((url) => url.includes('/dead.')), 'dead feed must be absent');
+    const real = movieStreams.streams.filter((s) => s.url);
+    real.forEach((stream, index) => {
+      assert.match(stream.name, new RegExp(`^${index + 1}\\. `), 'playable rows stay sequentially numbered');
+      assert.match(stream.description, /LIVE/, 'the synthetic session keeps channels currently live');
+    });
+    assert.match(real.find((s) => s.url.includes('/recent-a.')).description, /\(✅ \d+ mins? ago\)/);
+    assert.match(real.find((s) => s.url.includes('/stale.')).description, /\(✔️ 1 min ago\)/);
+    assert.match(real.find((s) => s.url.includes('/unknown.')).description, /\(unverified\)/);
+  } finally {
+    await stop(server.child);
+  }
+
+  writeHarvest([]);
+  fs.writeFileSync(espnRequests, '', 'utf8');
+  server = launch();
+  try {
+    await waitForStatus(origin, (s) => s.hits === 0, 10000);
+    const response = await fetch(`${base}/stream/movie/f1esall-channels.json`);
+    assert.equal(response.status, 200, `empty-harvest stream failed: ${server.logs()}`);
+    const empty = await response.json();
+    assert.equal(empty.streams.length, 2);
+    assert.equal(empty.streams[0].name, '📊 Stream Stats');
+    assert.equal(empty.streams[1].name, 'Playback Tip');
+    assert.ok(!empty.streams.some((s) => s.url));
+    assert.equal(fs.readFileSync(espnRequests, 'utf8'), '', 'empty All Channels still needs no ESPN lookup');
+  } finally {
+    await stop(server.child);
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+    try { fs.unlinkSync(espnRequests); } catch { /* first run */ }
+  }
+});
+
+// ── end-to-end: auto-only configured contract ──
+await test('end-to-end: auto-only manifest → catalog → meta → stream', async () => {
   const analyticsFile = path.join(TMP, 'analytics-fixture.db');
-  const harvestFile = path.join(TMP, 'harvest-m3u-fixture.json');
+  const harvestFile = path.join(TMP, 'harvest-auto-only-contract.json');
   try { fs.unlinkSync(analyticsFile); } catch { /* first run */ }
   try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
-  const fixtureM3U = [
-    '#EXTM3U',
-    '#EXTINF:-1 tvg-id="skyf1" group-title="Sports",EN: Sky Sports F1 HD',
-    `http://127.0.0.1:${FIXTURE_PORT}/skyf1.ts`,
-    '#EXTINF:-1 tvg-id="bein2" group-title="Sports",beIN SPORTS 2 AR FHD',
-    `http://127.0.0.1:${FIXTURE_PORT}/bein2.ts`,
-    '#EXTINF:-1 tvg-id="cnn" group-title="News",CNN International HD',
-    `http://127.0.0.1:${FIXTURE_PORT}/cnn.ts`,
-  ].join('\n');
-  const fixtureXMLTV = `<tv><programme start="20261206123000 +0000" stop="20261206163000 +0000" channel="skyf1"><title lang="en">Formula 1: Abu Dhabi Grand Prix Race</title><desc lang="en">Live from Yas Marina</desc></programme></tv>`;
+  const autoBase = `http://127.0.0.1:${FIXTURE_PORT}`;
+  const portal = { url: autoBase, username: 'u', password: 'p', maxConnections: '2' };
+  const now = Date.now();
+  const hit = (id, name, streamId, lang, quality) => ({
+    id,
+    name,
+    url: `${autoBase}/live/u/p/${streamId}.ts`,
+    source: 'auto',
+    alive: true,
+    probedAt: now,
+    detail: 'hls-segment-ok',
+    lang,
+    quality,
+    priority: 100,
+    portal,
+    streamId,
+  });
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 3,
+    updatedAt: 0,
+    stats: { hitsFound: 3, hitsAlive: 3 },
+    portals: [portal],
+    hits: [
+      hit('sky', 'EN: Sky Sports F1 HD', 1, 'en', 'HD'),
+      hit('bein', 'beIN SPORTS 2 AR FHD', 2, 'ar', 'FHD'),
+      hit('cnn', 'CNN International HD', 3, 'en', 'HD'),
+    ],
+  }), 'utf8');
 
   const fixtureServer = http.createServer((req, res) => {
-    if (req.url === '/m3u.m3u') { res.end(fixtureM3U); return; }
-    if (req.url === '/epg.xml') { res.end(fixtureXMLTV); return; }
+    const hls = /^(\/live\/u\/p\/\d+)\.m3u8$/.exec(req.url);
+    if (hls) {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end(`#EXTM3U\n#EXTINF:10,\n${hls[1]}.ts\n`);
+      return;
+    }
     res.setHeader('content-type', 'video/mp2t');
     res.end(tsBytes());
   });
   await new Promise((r) => fixtureServer.listen(FIXTURE_PORT, '127.0.0.1', r));
 
   const cfg = encodeConfig({
-    autoDiscover: false,
-    m3uUrl: `http://127.0.0.1:${FIXTURE_PORT}/m3u.m3u`,
-    xmltvUrl: `http://127.0.0.1:${FIXTURE_PORT}/epg.xml`,
+    autoDiscover: true,
     englishOnly: true, probe: true, pastHours: 72, aheadDays: 14,
   });
   const { child, logs } = spawnServer({
@@ -1518,6 +2573,9 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(man.catalogs.length, 4);
     assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1'));
     assert.ok(man.catalogs.some((x) => x.type === 'tv' && x.id === 'f1'));
+    assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1-channels' && x.name === 'F1 Channels'));
+    assert.ok(man.catalogs.some((x) => x.type === 'tv' && x.id === 'f1-channels' && x.name === 'F1 Channels'));
+    assert.ok(!man.catalogs.some((x) => x.id === 'f1-live'));
 
     // The addon logo is the high-resolution F1 wordmark served by this addon.
     assert.match(man.logo, /^http:\/\/[^/]+\/logo\.png$/, `manifest logo should be self-hosted: ${man.logo}`);
@@ -1555,8 +2613,9 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.ok(gp.videos === undefined);
 
     const liveCat = await (await fetch(`${base}/catalog/movie/f1-live.json`)).json();
-    assert.ok(liveCat.metas.every((m) => !m.name.endsWith('All Sources')));
-    assert.ok(liveCat.metas.every((m) => m.name.includes(' — ')));
+    assert.deepEqual(liveCat, { metas: [] }, 'legacy F1 Live catalogs stay empty');
+    const legacyTvCat = await (await fetch(`${base}/catalog/tv/f1-live.json`)).json();
+    assert.deepEqual(legacyTvCat, { metas: [] }, 'legacy TV F1 Live catalog stays empty');
 
     const tvCat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();
     const tvRace = tvCat.metas.find((m) => m.id === gp.id);
@@ -1617,7 +2676,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     await (await fetch(`${base}/stream/movie/${gp.id}.json`)).json();
     await wait(900);
     const str = await (await fetch(`${base}/stream/movie/${gp.id}.json`)).json();
-    assert.ok(str.streams.length >= 2, 'plain GP item keeps the M3U feed');
+    assert.ok(str.streams.length >= 3, 'plain GP item keeps the auto-discovered feed');
 
     // The first row is the non-playable status/referral stream.
     const info = str.streams[0];
@@ -1627,8 +2686,8 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(info.behaviorHints, undefined, 'status stream must not send hints');
     assert.equal(info.externalUrl, 'https://torbox.app/subscription?referral=8c0e48b0-1704-4aa7-8216-8b9e21938cdd',
       'status stream should open the TorBox referral in a browser');
-    assert.match(info.description, /^Streams found 0 · Alive 0 · Showing \d+ · Next refresh pending/,
-      `a clean M3U-only fixture has no harvest counters; actual: ${info.description}`);
+    assert.match(info.description, /^Streams found 3 · Alive 3 · Showing 1 · Next refresh pending/,
+      `the auto fixture drives harvest counters; actual: ${info.description}`);
     assert.match(info.description, / — Tap for a TorBox Referral$/,
       'status stream invites the TorBox referral tap');
 
@@ -1637,6 +2696,7 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(str.streams[1].externalUrl, 'https://www.videolan.org/vlc/');
     const real = str.streams[2];
     assert.ok(real, 'expected a real feed after the status row');
+    assert.equal(real.url, `${autoBase}/live/u/p/1.m3u8`, 'the auto feed keeps direct HLS playback');
     assert.deepEqual(real.behaviorHints, { notWebReady: true },
       'HTTP MPEG-TS streams must not use Stremio\'s web-ready playback path');
     assert.equal(real.title, undefined, 'title must not be sent: Stremio aliases it to description');
@@ -1661,8 +2721,8 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.equal(usage.ok, true, JSON.stringify(usage));
     assert.equal(usage.stream.visitorDays, 1, `same-day requests must dedupe: ${JSON.stringify(usage.stream)}`);
     assert.ok(usage.stream.requests >= 2, `expected both stream requests: ${JSON.stringify(usage.stream)}`);
-    assert.equal(usage.stream.empty, 1,
-      'the initial health-warmup request is empty; the later playable request is not');
+    assert.equal(usage.stream.empty, 0,
+      'pre-verified auto feeds make both initial stream requests playable');
     assert.ok(usage.active.visitorDays >= 1, 'broad addon visits should still be counted');
 
     const dashboard = await (await fetch(
@@ -1674,18 +2734,17 @@ await test('end-to-end: manifest → catalog → meta → stream (M3U)', async (
     assert.match(dashboard, /role="tooltip"/);
     assert.match(dashboard, /All addon visitors/);
 
-    // Checked after the analytics snapshot: an All Sources list with no auto
-    // feeds is legitimately empty, so it must not pollute the playable-list
-    // "empty" counter asserted above.
+    // Checked after the analytics snapshot so this additional playable request
+    // cannot change the counters asserted above.
     const allStr = await (await fetch(`${base}/stream/movie/${gpAll.id}.json`)).json();
-    assert.equal(allStr.streams.length, 2, 'All Sources must ignore M3U feeds, keeping stats and VLC only');
-    assert.match(allStr.streams[0].description, /Showing 0\b/);
+    assert.equal(allStr.streams.length, 3, 'All Sources keeps stats, VLC, and the auto feed');
+    assert.match(allStr.streams[0].description, /Showing 1\b/);
 
-    // A stale or out-of-window `-all` id still must not include M3U/Xtream
-    // feeds: the variant comes from the id, not from a successful GP lookup.
+    // A stale or out-of-window `-all` id still serves the same auto-only
+    // variant: it comes from the id, not from a successful GP lookup.
     const staleAll = await (await fetch(`${base}/stream/movie/f1es999999999-all.json`)).json();
-    assert.equal(staleAll.streams.length, 2, 'out-of-window All Sources keeps stats and VLC only');
-    assert.match(staleAll.streams[0].description, /Showing 0\b/);
+    assert.equal(staleAll.streams.length, 3, 'out-of-window All Sources keeps the auto feed');
+    assert.match(staleAll.streams[0].description, /Showing 1\b/);
 
     // Old session IDs must keep working for clients holding a cached catalog.
     const debug = await (await fetch(`http://127.0.0.1:${PORT}/debug`)).json();
@@ -1778,11 +2837,12 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     assert.match(cfgPage, /torbox\.app\/subscription\?referral=/, 'stream counters link to the TorBox referral');
     assert.ok(status.aliveHits >= 1, `no alive hits; status: ${JSON.stringify(status)}`);
 
-    const cat = await (await fetch(`${base}/catalog/tv/f1.json`)).json();
+    const resourceConfig = encodeConfig({ pastHours: 72 });
+    const cat = await (await fetch(`${base}/${resourceConfig}/catalog/tv/f1.json`)).json();
     const race = cat.metas.find((m) => m.name === 'Abu Dhabi GP');
     assert.ok(race, `expected Abu Dhabi GP, got ${cat.metas.map((m) => m.name).join(' | ')}`);
 
-    const str = await (await fetch(`${base}/stream/tv/${race.id}.json`)).json();
+    const str = await (await fetch(`${base}/${resourceConfig}/stream/tv/${race.id}.json`)).json();
     assert.ok(str.streams.length >= 1, `expected auto streams; logs: ${logs()}`);
     assert.ok(!str.streams.some((s) => s.url === 'about:blank'), 'info stream must not use about:blank');
     const statusStream = str.streams[0];
@@ -1817,47 +2877,132 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
   }
 });
 
-// ── end-to-end: user feeds on a busy single-slot portal ──
-await test('liveness: a busy user portal is unknown, not dead', async () => {
+// ── auto-only configured streams ignore every legacy user endpoint ──
+await test('auto-only streams: legacy user URLs are never requested', async () => {
+  const requests = [];
   const fixture = http.createServer((req, res) => {
-    if (req.url === '/list.m3u') {
+    requests.push(req.url);
+    if (req.url === '/legacy/list.m3u') {
       res.setHeader('content-type', 'audio/x-mpegurl');
       res.end([
         '#EXTM3U',
-        '#EXTINF:-1 group-title="Sports",EN: Sky Sports F1 HD',
-        `http://127.0.0.1:${fixture.address().port}/busy.ts`,
+        '#EXTINF:-1 group-title="Sports",EN: Sky Sports F1 User HD',
+        `http://127.0.0.1:${fixture.address().port}/legacy-user.ts`,
       ].join('\n'));
       return;
     }
-    // The user's max_connections=1 account is already playing elsewhere.
-    res.statusCode = 401;
-    res.end('busy');
+    if (req.url === '/legacy/guide.xml') {
+      res.setHeader('content-type', 'application/xml');
+      res.end('<tv/>');
+      return;
+    }
+    if (req.url.startsWith('/legacy-xtream/player_api.php')) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify([{
+        stream_id: 99, name: 'F1 TV User', stream_icon: '', category_id: '1', epg_channel_id: 'user',
+      }]));
+      return;
+    }
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(tsBytes());
   });
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${fixture.address().port}`;
+  const harvestFile = path.join(TMP, 'harvest-auto-only-legacy.json');
+  const autoUrl = `${base}/auto/live/u/p/1.ts`;
+  const now = Date.now();
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 3,
+    updatedAt: now,
+    stats: {},
+    portals: [],
+    hits: [{
+      id: 'auto-only', name: 'EN: Sky Sports F1 HD', source: 'auto', alive: true,
+      probedAt: now, detail: 'hls-segment-ok', url: autoUrl, lang: 'en', quality: 'HD', priority: 100,
+      portal: { url: `${base}/auto`, username: 'u', password: 'p', maxConnections: '1' }, streamId: 1,
+    }],
+  }), 'utf8');
+  const legacyConfig = encodeRawConfig({
+    autoDiscover: true,
+    m3uUrl: `${base}/legacy/list.m3u`,
+    xmltvUrl: `${base}/legacy/guide.xml`,
+    xtreamUrl: `${base}/legacy-xtream`,
+    xtreamUser: 'legacy-user',
+    xtreamPass: 'legacy-pass',
+    englishOnly: false,
+    epg: false,
+    probe: false,
+    maxStreams: 20,
+    firstRunWaitMs: 0,
+  });
+  const entry = (name) => pathToFileURL(path.join(process.cwd(), 'src', name)).href;
   try {
-    const port = fixture.address().port;
-    const session = {
-      shortName: 'Abu Dhabi Grand Prix',
-      raceName: 'Abu Dhabi Grand Prix',
-      circuit: 'Yas Marina Circuit',
-      label: 'Race',
-      type: 'Race',
-      start: new Date(Date.now() - 3600e3),
-      end: new Date(Date.now() + 3600e3),
-    };
-    const streams = await findSessionStreams({
-      autoDiscover: false,
-      m3uUrl: `http://127.0.0.1:${port}/list.m3u`,
-      englishOnly: true,
-      probe: true,
-      epg: false,
-      maxStreams: 20,
-    }, session, { fast: false });
-    const real = streams.filter((s) => s.url);
-    assert.equal(real.length, 0, `a busy 401 is not verified, so it is not offered: ${JSON.stringify(streams)}`);
-    assert.match(streams[0].description, /No verified streams/);
+    const streams = await runJsonScript(`
+      import { parseConfig } from ${JSON.stringify(entry('config.js'))};
+      import { findSessionStreams } from ${JSON.stringify(entry('session-streams.js'))};
+      const session = {
+        shortName: 'Test GP', raceName: 'Test Grand Prix', circuit: 'Test Circuit',
+        label: 'Race', type: 'Race', start: new Date(Date.now() - 3600e3), end: new Date(Date.now() + 3600e3),
+      };
+      const cfg = parseConfig(${JSON.stringify(legacyConfig)});
+      process.stdout.write(JSON.stringify(await findSessionStreams(cfg, session, { fast: true })));
+    `, { F1_HARVEST_FILE: harvestFile, F1_REFRESH_MS: '600000' });
+    assert.deepEqual(requests, [], 'M3U, XMLTV, and user-Xtream endpoints must stay untouched');
+    assert.deepEqual(
+      streams.filter((stream) => stream.url).map((stream) => stream.url),
+      [autoUrl.replace(/\.ts$/, '.m3u8')],
+      'every playable URL must come from the auto-discovered fixture',
+    );
   } finally {
     await new Promise((r) => fixture.close(r));
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
+  }
+});
+
+// ── invalid legacy configs get auto-only guidance without source requests ──
+await test('invalid config: auto-only guidance never requests legacy sources', async () => {
+  const requests = [];
+  const legacyFixture = http.createServer((req, res) => {
+    requests.push(req.url);
+    res.statusCode = 500;
+    res.end('removed legacy endpoint must not be requested');
+  });
+  await new Promise((r) => legacyFixture.listen(0, '127.0.0.1', r));
+  const legacyBase = `http://127.0.0.1:${legacyFixture.address().port}`;
+  const legacyConfig = encodeRawConfig({
+    autoDiscover: false,
+    m3uUrl: `${legacyBase}/legacy/list.m3u?username=legacy-user&password=legacy-pass`,
+    xmltvUrl: `${legacyBase}/legacy/guide.xml?username=legacy-user&password=legacy-pass`,
+    xtreamUrl: `${legacyBase}/legacy-xtream?username=legacy-user&password=legacy-pass`,
+    xtreamUser: 'legacy-user',
+    xtreamPass: 'legacy-pass',
+  });
+  const harvestFile = path.join(TMP, 'harvest-invalid-legacy-config.json');
+  fs.writeFileSync(harvestFile, JSON.stringify({
+    version: 3, updatedAt: Date.now(), stats: {}, portals: [], hits: [],
+  }), 'utf8');
+  const addonBase = `http://127.0.0.1:${INVALID_CONFIG_PORT}`;
+  const { child, logs } = spawnServer({
+    PORT: String(INVALID_CONFIG_PORT),
+    F1_AUTO_START: '0',
+    F1_ANALYTICS: '0',
+    F1_PROBE: '0',
+    F1_REFRESH_MS: '600000',
+    F1_HARVEST_FILE: harvestFile,
+  });
+  try {
+    await waitForStatus(addonBase, (s) => typeof s.running === 'boolean', 10000);
+    const response = await fetch(`${addonBase}/${legacyConfig}/manifest.json`);
+    assert.equal(response.status, 400, `invalid config must keep HTTP 400: ${logs()}`);
+    assert.match(response.headers.get('content-type') || '', /^application\/json/,
+      'invalid config must keep its JSON response');
+    assert.deepEqual(await response.json(), { error: 'Invalid config — enable auto-discovery.' });
+    await wait(100);
+    assert.deepEqual(requests, [], 'credential-bearing M3U, XMLTV, and Xtream URLs must stay untouched');
+  } finally {
+    child.kill();
+    await new Promise((r) => legacyFixture.close(r));
+    try { fs.unlinkSync(harvestFile); } catch { /* first run */ }
   }
 });
 
@@ -2104,9 +3249,20 @@ await test('auto discovery: single-slot portals are probed once and keep channel
       }));
       return;
     }
+    const hls = /^\/live\/([^/]+)\/([^/]+)\/(\d+)\.m3u8$/.exec(u.pathname);
+    if (hls) {
+      liveCounts.set(hls[1], (liveCounts.get(hls[1]) || 0) + 1);
+      if (hls[1] === busyAccount) {
+        res.statusCode = 401;
+        res.end('busy');
+        return;
+      }
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end(`#EXTM3U\n#EXTINF:10,\n${u.pathname.replace(/\.m3u8$/, '.ts')}\n`);
+      return;
+    }
     const live = /^\/live\/([^/]+)\/([^/]+)\/(\d+)\.ts$/.exec(u.pathname);
     if (live) {
-      liveCounts.set(live[1], (liveCounts.get(live[1]) || 0) + 1);
       if (live[1] === busyAccount) {
         res.statusCode = 401;
         res.end('busy');
@@ -2153,12 +3309,13 @@ await test('auto discovery: single-slot portals are probed once and keep channel
     assert.equal(harvest.aliveHits, 3,
       `harvest plus rolling validation should verify three feeds, got ${harvest.aliveHits}`);
 
-    const cat = await (await fetch(`${base}/catalog/movie/f1.json`)).json();
+    const resourceConfig = encodeConfig({ pastHours: 72 });
+    const cat = await (await fetch(`${base}/${resourceConfig}/catalog/movie/f1.json`)).json();
     const gp = cat.metas.find((m) => m.name === 'Abu Dhabi GP');
     const gpAll = cat.metas.find((m) => m.name === 'Abu Dhabi GP - All Sources');
     assert.ok(gp && gpAll, `expected both GP items: ${cat.metas.map((m) => m.name).join(' | ')}`);
-    const plain = await (await fetch(`${base}/stream/movie/${gp.id}.json`)).json();
-    const all = await (await fetch(`${base}/stream/movie/${gpAll.id}.json`)).json();
+    const plain = await (await fetch(`${base}/${resourceConfig}/stream/movie/${gp.id}.json`)).json();
+    const all = await (await fetch(`${base}/${resourceConfig}/stream/movie/${gpAll.id}.json`)).json();
     const plainReal = plain.streams.filter((s) => s.url);
     const allReal = all.streams.filter((s) => s.url);
     const accounts = plainReal.map((s) => new URL(s.url).pathname.split('/')[2]);
@@ -2219,8 +3376,8 @@ await test('end-to-end: analytics is token-gated and /debug is redacted', async 
     assert.ok(up, `server did not start: ${logs()}`);
 
     // A config-bearing addon request, forwarded from a client address.
-    const cfg = encodeConfig({
-      autoDiscover: false,
+    const cfg = encodeRawConfig({
+      autoDiscover: true,
       xtreamUrl: 'http://portal.example:8080',
       xtreamUser: 'leak-user',
       xtreamPass: 'leak-pass',

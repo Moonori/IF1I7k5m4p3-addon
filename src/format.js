@@ -6,7 +6,7 @@
 // aliases it to `description`, so sending both breaks its parser).
 
 import { tagsOf } from './matching.js';
-import { isRecentlyVerified } from './playback-health.js';
+import { isBusyHealth, isRecentlyRechecked, isRecentlyVerified } from './playback-health.js';
 
 // TorBox referral link. Used by the configure page promo/counters and by the
 // non-playable status stream that opens it in a browser.
@@ -186,20 +186,24 @@ export function buildStream(feed, { url, live = false, session = null } = {}) {
     if (schedule) firstLine.push(schedule);
   }
 
-  // Xtream's raw .ts endpoint stalls Stremio's live player after a short
-  // buffer; its HLS twin plays continuously. Probes still use the .ts URL,
-  // and user M3U links are never rewritten.
-  const playbackUrl = (feed.source === 'Auto' || feed.source === 'Xtream')
+  // Auto-discovered Xtream portals' raw .ts endpoints stall Stremio's live
+  // player after a short buffer; their HLS twins play continuously. Detailed
+  // probes validate this same playback URL, and non-auto links are never rewritten.
+  const sourceName = String(feed.source ?? '').toLowerCase();
+  const playbackUrl = sourceName === 'auto'
     && typeof url === 'string'
     ? url.replace(/\.ts(?=\?|$)/i, '.m3u8')
     : url;
   const secondLine = [];
-  if (isRecentlyVerified(feed)) {
-    secondLine.push(`✔️ (${new Date(feed.probedAt).toLocaleTimeString(undefined, {
-      hour: '2-digit', minute: '2-digit', hour12: false,
-    })})`);
-  } else if (feed.detail === 'busy') secondLine.push('busy');
-  else secondLine.push('unverified');
+  const now = Date.now();
+  if (isRecentlyVerified(feed, now)) {
+    const minutes = Math.max(0, Math.round((now - feed.probedAt) / 60000));
+    secondLine.push(`(✅ ${minutes} ${minutes === 1 ? 'min' : 'mins'} ago)`);
+  } else if (isRecentlyRechecked(feed, now)) {
+    const minutes = Math.max(0, Math.round((now - feed.recheckedAt) / 60000));
+    secondLine.push(`(✔️ ${minutes} ${minutes === 1 ? 'min' : 'mins'} ago)`);
+  } else if (isBusyHealth(feed)) secondLine.push('(busy)');
+  else secondLine.push('(unverified)');
   const source = sourceDomain(playbackUrl);
   if (source) secondLine.push(`Source: ${source}`);
 

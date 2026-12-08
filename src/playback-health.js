@@ -2,9 +2,10 @@
 // evidence: valid MPEG-TS packets for TS, or a playlist and a real segment for
 // HLS. A 200 playlist alone is never enough.
 
-export const VERIFIED_TTL_MS = 3 * 60 * 60 * 1000;
+export const VERIFIED_TTL_MS = 30 * 60 * 1000;
+export const RECHECK_TTL_MS = 15 * 60 * 1000;
 
-/** A feed counts as Verified Only for 3 hours after a detailed pass. */
+/** A feed counts as Verified Only for 30 minutes after a detailed pass. */
 export function isRecentlyVerified(feed, now = Date.now()) {
   const checkedAt = Number(feed?.probedAt ?? 0);
   const age = now - checkedAt;
@@ -12,6 +13,43 @@ export function isRecentlyVerified(feed, now = Date.now()) {
     && checkedAt > 0
     && age >= 0
     && age <= VERIFIED_TTL_MS;
+}
+
+/** A successful lightweight pass has its own marker, never detailed eligibility. */
+export function isRecentlyRechecked(feed, now = Date.now()) {
+  const checkedAt = Number(feed?.recheckedAt ?? 0);
+  const age = now - checkedAt;
+  return feed?.alive === true
+    && checkedAt > 0
+    && age >= 0
+    && age <= RECHECK_TTL_MS;
+}
+
+/** Busy may be legacy-normalized or retain the real HTTP probe detail. */
+export function isBusyHealth(feed) {
+  return feed?.detail === 'busy' || feed?.detail === 'http-401' || feed?.detail === 'http-429';
+}
+
+/** Apply one detailed result without confusing inconclusive media with death. */
+export function applyDetailedResult(feed, result, now = Date.now()) {
+  feed.alive = result?.state === 'alive' ? true : result?.state === 'dead' ? false : null;
+  feed.probedAt = now;
+  feed.detail = result?.detail ?? (result?.state === 'busy' ? 'busy' : 'unknown');
+  return feed;
+}
+
+const DEAD_RETRY_MS = 15 * 60 * 1000;
+const BUSY_RETRY_MS = 5 * 60 * 1000;
+const UNKNOWN_RETRY_MS = 60 * 1000;
+
+/** Shared detailed retry policy for harvest and rolling auto-feed validation, honoring lightweight rechecks. */
+export function isDueForValidation(hit, now = Date.now()) {
+  if (isRecentlyVerified(hit, now)) return false;
+  const checkedAt = Math.max(Number(hit.probedAt) || 0, Number(hit.recheckedAt) || 0);
+  if (hit.alive === false && checkedAt && now - checkedAt < DEAD_RETRY_MS) return false;
+  if (isBusyHealth(hit) && checkedAt && now - checkedAt < BUSY_RETRY_MS) return false;
+  if (hit.alive === null && hit.detail && checkedAt && now - checkedAt < UNKNOWN_RETRY_MS) return false;
+  return true;
 }
 
 function httpResult(state, status, detail = null) {
@@ -158,7 +196,8 @@ async function probeDetailedTs(url) {
 /** The URL a feed uses for playback, and therefore for detailed validation. */
 export function playbackProbeUrl(feed) {
   const url = String(feed?.url ?? feed ?? '');
-  if ((feed?.source === 'Auto' || feed?.source === 'Xtream') && /\.ts(?=\?|$)/i.test(url)) {
+  const source = String(feed?.source ?? '').toLowerCase();
+  if (source === 'auto' && /\.ts(?=\?|$)/i.test(url)) {
     return url.replace(/\.ts(?=\?|$)/i, '.m3u8');
   }
   return url;

@@ -1,9 +1,8 @@
 // Log/diagnostic redaction.
 //
-// Addon URLs are `/<base64url config>/manifest.json`. That config can carry
-// portal credentials (xtreamUser, xtreamPass, m3uUrl, xmltvUrl), so the
-// request trace and /debug must never echo the segment. Tokens in query
-// strings are redacted for the same reason.
+// Addon URLs are `/<base64url config>/manifest.json`. That config is private
+// installation state, so the request trace and /debug must never echo the
+// segment. Tokens in query strings are redacted for the same reason.
 
 const TOP_LEVEL = new Set([
   '', 'configure', 'manifest.json', 'status', 'debug', 'analytics',

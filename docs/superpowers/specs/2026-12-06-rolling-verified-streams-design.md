@@ -32,9 +32,11 @@ available.
 - `401`/`429` means `busy`, not dead.
 - HLS validation requires a playlist and a real segment. TS validation requires
   MPEG-TS bytes.
-- Health metadata includes `state`, `checkedAt`, and `detail`; it is not a
-  permanent whitelist.
+- Health metadata includes `alive`, `probedAt`, `recheckedAt`, and `detail`; it
+  is not a permanent whitelist. Result application remains keyed by URL.
 - Client requests continue to be answered from cache immediately.
+- `F1_PROBE=0` disables every background media-probe path. Plain Verified Only
+  cannot gain new playable entries while detailed probing is disabled.
 
 ## Approaches
 
@@ -52,15 +54,18 @@ available.
 
 ### Health states
 
-Each harvested feed gets `state`, `checkedAt`, and `detail`:
+Each harvested feed gets `alive`, `probedAt`, `recheckedAt`, and `detail`:
 
-- `alive`: the detailed check passed recently.
-- `dead`: the endpoint or media is confirmed unavailable.
-- `busy`: 401/429 or another temporary account conflict.
-- `unknown`: not checked yet, timed out, or otherwise inconclusive.
+- `alive === true`: the latest detailed check passed.
+- `alive === false`: the endpoint or media is confirmed unavailable.
+- `alive === null` with `detail === 'busy'`, `'http-401'`, or `'http-429'`:
+  401/429 or another temporary account conflict.
+- `alive === null`: not checked yet, timed out, or otherwise inconclusive.
 
-`alive` expires after **3 hours**. `dead` is retried after **15 minutes**.
-`busy` is retried after **5 minutes**. `unknown` has no validity claim.
+`alive` expires after **30 minutes** using only the detailed `probedAt`. `dead`
+is retried after **15 minutes**, `busy` after **5 minutes**, and `unknown` after
+about **60 seconds**. Retry backoff uses the latest relevant detailed or
+lightweight timestamp without extending the detailed TTL.
 
 ### Rolling validator
 
@@ -71,29 +76,46 @@ prioritizing unknown and oldest-checked feeds. Only one feed per account at a
 time, at most two accounts in parallel. Persist results after each batch.
 
 The batch is sized so a full rolling pass normally completes within the
-3-hour validity window. This is one continuous rolling pass, not a full
-revalidation every 5 minutes and not a separate pre-session schedule.
+30-minute validity window. This is one continuous rolling pass, not a full
+revalidation every 5 minutes. Harvest detailed probes, rolling probes, user
+M3U/Xtream probes, and non-detailed rechecks share one completion-driven
+scheduler: one feed at a time per canonical account and at most two accounts
+globally. Canonical Xtream/auto identity is normalized portal base URL plus
+username; M3U accounts remain distinct by playlist URL.
+
+Already detailed-verified auto feeds also receive a lightweight `probeStream`
+recheck on the original URL every 15 minutes and once at T-2 minutes before a
+session. Automatic imminent-session discovery is independent of routine due
+work, and overlapping triggers retain their intent. Lightweight passes update
+`recheckedAt` but never extend `probedAt` or grant plain Verified Only eligibility.
 
 ### Verified Only plain list
 
-The plain `Name GP` entry includes only feeds with `state === 'alive'` and a
-`checkedAt` within the last **3 hours**, including user M3U/Xtream feeds.
+The plain `Name GP` entry includes only feeds with `alive === true` and a
+detailed `probedAt` within the last **30 minutes**, including user M3U/Xtream feeds.
 If none qualify, it returns only non-playable rows (Stream Stats and Playback
 Tip), with a "No verified streams" message. All Sources remains the fallback for backups and unverified feeds.
 
 ### All Sources indicators
 
-All Sources keeps its existing non-dead superset. Descriptions add a compact
-health marker: `✓ HH:MM` for a recent detailed pass, `busy`, or `unverified`.
-No health-based filtering beyond the existing removal of confirmed-dead feeds.
+All Sources keeps its existing non-dead superset. Descriptions add
+`(✅ N mins ago)` for a recent detailed pass, otherwise `(✔️ N mins ago)` for a
+successful lightweight pass within its 15-minute interval, plus `(busy)` or `(unverified)`.
+The detailed marker uses `probedAt`; the lightweight marker uses `recheckedAt`
+and never substitutes for detailed verification in the plain list. No other
+health-based filtering applies beyond removal of confirmed-dead feeds.
 
 ### Validation details
 
-- Reuse `probeStream` for TS endpoints.
-- Add an HLS check that fetches the playlist, resolves a segment, and verifies
-  MPEG-TS bytes. A playlist without a playable segment is not alive.
-- Auto/Xtream playback URLs remain HLS for Stremio. Probes may use the `.ts`
-  endpoint for TS feeds and the HLS endpoint for HLS validation.
+- Detailed TS checks require MPEG-TS sync bytes. HLS checks require a playlist
+  and a real MPEG-TS segment; a playlist without a playable segment is not alive.
+  Playlists are capped at 1 MiB and redirect-relative URLs resolve against final
+  response URLs.
+- Auto/Xtream `.ts` playback URLs are rewritten to `.m3u8` for Stremio and for
+  detailed probing regardless of source casing. User M3U URLs are never rewritten.
+- Only confirmed HTTP endpoint/segment-unavailable results become dead. Timeout,
+  malformed playlists, bad TS, and bad segments remain unknown with their real detail.
+- Non-detailed rechecks alone reuse `probeStream`, always on the original URL.
 
 ## Testing
 
@@ -102,7 +124,11 @@ No health-based filtering beyond the existing removal of confirmed-dead feeds.
 - Plain list includes only recent alive feeds and returns status-only when none
   qualify.
 - All Sources keeps backups and shows health markers.
-- Per-account probes never run concurrently.
+- Per-account probes never run concurrently, including across auto and equivalent
+  user-Xtream paths; saturated global submissions and rejections still drain.
+- Lightweight recheck timing, T-2 discovery/queueing, marker precedence, and
+  detailed/non-detailed retry timestamps.
+- `F1_PROBE=0` produces no media requests through any background probe path.
 - The rolling pass resumes after each 5-minute harvest without blocking client
   requests and normally completes within the 30-minute validity window.
 - Full suite passes; local endpoints verified.

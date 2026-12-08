@@ -1,17 +1,14 @@
-// Turns one F1 session + every available source into a ranked list of feeds.
+// Turns one F1 session + auto-discovered candidates into a ranked list of feeds.
 // Pipeline (VyseTV-style): keyword filter → EPG match → English filter →
 // liveness → quality/priority sort.
 
-import { getChannels, programmesFor } from './sources/m3u.js';
-import { getLiveStreams, streamUrl, shortEpg } from './sources/xtream.js';
-import { shortEpg as portalShortEpg, normalizeUrl } from './portals.js';
+import { shortEpg as portalShortEpg } from './portals.js';
 import { getHits, ensureFresh, waitForHits, getStatus } from './harvester.js';
 import {
   matchesKeywords, epgScore, languageOf, mapLimited, tagsOf,
   qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
-import { applyUserHealth } from './rolling-validation.js';
 import { isRecentlyVerified } from './playback-health.js';
 import {
   buildStream, channelKey, buildStatusStream, buildVlcStream, numberStreams,
@@ -66,19 +63,10 @@ export async function findSessionStreams(cfg, session, options = {}) {
  * Stremio/AIOStreams get the list immediately instead of timing out.
  */
 async function findRealSessionStreams(cfg, session, { fast = true, allSources = false } = {}) {
-  const [auto, m3u, xt] = await Promise.all([
-    autoCandidates(cfg, fast),
-    // All Sources is auto-discovery only: user M3U/Xtream feeds stay in the
-    // plain list and must never leak into the "every source" view.
-    allSources ? [] : m3uCandidates(cfg),
-    allSources ? [] : xtreamCandidates(cfg),
-  ]);
-
-  let candidates = dedupe([...auto, ...m3u, ...xt]);
+  let candidates = dedupe(await autoCandidates(cfg, fast));
 
   // 1. Is this even an F1 channel?
   candidates = candidates.filter((c) => matchesKeywords(c.name, F1_KEYWORDS, F1_EXCLUDE));
-  if (!allSources) candidates = applyUserHealth(candidates, cfg);
   if (!candidates.length) return [];
 
   // 2. Tag language up front so EPG work is spent on the feeds we want.
@@ -104,8 +92,7 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
   if (!chosen.length) return [];
 
   // 5. Liveness. Auto hits were already probed during harvest and must never
-  //    be re-probed from a request. User sources are handled by the shared
-  //    background user-health scheduler instead of a second direct probe path.
+  //    be re-probed from a request.
 
   // Prefer feeds that answered; if every probe failed, still return candidates.
   // All Sources is a superset: keep verified and unverified feeds, but never a
@@ -118,8 +105,8 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
     if (!chosen.length) chosen = candidates;
   }
 
-  // The plain GP entry is Verified Only: a detailed pass is valid for 3
-  // hours. All Sources remains the backup superset with health indicators.
+  // The plain GP entry is Verified Only: a detailed pass is valid for 30
+  // minutes. All Sources remains the backup superset with health indicators.
   if (!allSources) chosen = chosen.filter((c) => isRecentlyVerified(c));
 
   const aliveRank = (c) => (isRecentlyVerified(c) ? 2 : c.alive === false ? 0 : 1);
@@ -161,8 +148,6 @@ function pickDiverseFeeds(chosen, cfg, rank) {
   // time so no single account dominates the start of the list.
   const accountKey = (f) => {
     if (f.portal?.url) return `${f.portal.url}|${f.portal.username ?? ''}`;
-    if (f.source === 'Xtream') return `xtream|${cfg.xtreamUrl}|${cfg.xtreamUser}`;
-    if (f.source === 'M3U') return `m3u|${cfg.m3uUrl}`;
     try {
       const u = new URL(f.url);
       const parts = u.pathname.split('/');
@@ -268,6 +253,7 @@ async function autoCandidates(cfg, fast = false) {
     quality: h.quality || tagsOf(h.name).quality,
     alive: h.alive,
     probedAt: h.probedAt ?? null,
+    recheckedAt: h.recheckedAt ?? null,
     detail: h.detail ?? null,
     priority: h.priority ?? channelPriority(h.name),
     portal: h.portal,
@@ -291,71 +277,12 @@ function cachedProgrammes(hit) {
     .filter((p) => !Number.isNaN(p.start.getTime()) && !Number.isNaN(p.stop.getTime()));
 }
 
-// ── user M3U playlist ────────────────────────────────────────────────────
-
-async function m3uCandidates(cfg) {
-  if (!cfg.m3uUrl) return [];
-  try {
-    const { channels, epgIndex } = await getChannels(cfg.m3uUrl, cfg.xmltvUrl);
-    return channels
-      .filter((c) => /^https?:\/\//i.test(c.url))
-      .map((c) => {
-        const epgs = programmesFor(
-          epgIndex, c,
-          new Date(Date.now() - 6 * 3600e3),
-          new Date(Date.now() + 14 * 24 * 3600e3),
-        );
-        const epgLang = epgs.find((p) => p.lang)?.lang ?? null;
-        return {
-          id: `m3u:${c.url}`,
-          name: c.name,
-          url: c.url,
-          source: 'M3U',
-          m3uUrl: cfg.m3uUrl,
-          logo: c.logo || null,
-          lang: languageOf(c.name, epgLang),
-          langTag: tagsOf(c.name).lang,
-          epgLang,
-          quality: tagsOf(c.name).quality,
-          priority: channelPriority(c.name),
-          epgProgrammes: epgs,
-        };
-      });
-  } catch {
-    return [];
-  }
-}
-
-// ── user Xtream portal ───────────────────────────────────────────────────
-
-async function xtreamCandidates(cfg) {
-  if (!cfg.xtreamUrl || !cfg.xtreamUser) return [];
-  try {
-    const { base, streams } = await getLiveStreams(cfg);
-    return streams.map((s) => ({
-      id: `xt:${s.id}`,
-      name: s.name,
-      url: streamUrl(base, cfg, s),
-      source: 'Xtream',
-      portal: { url: base, username: cfg.xtreamUser },
-      logo: s.icon || null,
-      lang: languageOf(s.name),
-      langTag: tagsOf(s.name).lang,
-      quality: tagsOf(s.name).quality,
-      priority: channelPriority(s.name),
-      streamDbId: s.id,
-    }));
-  } catch {
-    return [];
-  }
-}
-
 // ── EPG scoring ──────────────────────────────────────────────────────────
 
 async function applyEpgScores(cfg, candidates, session, { network = true, deadline = Infinity } = {}) {
   const guideTokens = sessionGuideTokens(session);
 
-  // Pre-fetched XMLTV programmes (M3U) are free; use them first.
+  // Programmes cached during harvest are free; use them first.
   for (const c of candidates) {
     if (Array.isArray(c.epgProgrammes)) {
       c.score = bestEpgScore(c.epgProgrammes, session);
@@ -383,10 +310,6 @@ async function applyEpgScores(cfg, candidates, session, { network = true, deadli
           // different guides, so they must never share a cache entry.
           const key = `auto|${c.portal.url}|${c.portal.username ?? ''}|${c.streamId}`;
           programmes = await epgCached(key, () => portalShortEpg(c.portal, c.streamId, { limit: 4 }));
-        } else if (c.source === 'Xtream' && c.streamDbId) {
-          const base = normalizeUrl(cfg.xtreamUrl);
-          const key = `xt|${base}|${cfg.xtreamUser}|${c.streamDbId}`;
-          programmes = await epgCached(key, () => shortEpg(base, cfg, c.streamDbId, 4));
         }
       } catch (e) {
         console.error(`[epg] ${c.source} ${c.streamId ?? c.id}: ${e?.message ?? e}`);

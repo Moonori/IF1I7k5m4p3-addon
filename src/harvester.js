@@ -13,9 +13,12 @@ import { loadCatalog, shuffle } from './catalog/index.js';
 import { verifyPortal, getLiveStreams, streamUrl } from './portals.js';
 import { getSecret } from './secret.js';
 import {
-  isF1Channel, channelPriority, languageOf, tagsOf, probeStream, mapLimited,
+  isF1Channel, channelPriority, languageOf, tagsOf, mapLimited,
 } from './matching.js';
-import { isRecentlyVerified, probeFeed } from './playback-health.js';
+import {
+  applyDetailedResult, isDueForValidation, isRecentlyVerified, probeFeed,
+} from './playback-health.js';
+import { canonicalAccountKey, scheduleProbe } from './probe-scheduler.js';
 
 function intEnv(name, fallback) {
   const n = Number(process.env[name]);
@@ -34,7 +37,6 @@ const CONFIG = {
   maxPerPortal: intEnv('F1_MAX_PER_PORTAL', 15),
   refreshMs: intEnv('F1_REFRESH_MS', 5 * 60 * 1000),
   verifyConcurrency: intEnv('F1_VERIFY_CONCURRENCY', 8),
-  probeConcurrency: intEnv('F1_PROBE_CONCURRENCY', 24),
   probe: boolEnv('F1_PROBE', true),
   reddit: boolEnv('F1_REDDIT', false),
   file: process.env.F1_HARVEST_FILE || path.join(process.cwd(), 'data', 'harvest.json'),
@@ -43,7 +45,6 @@ const CONFIG = {
 // v2 changed probe semantics: 401/429 is "busy" (unknown), and an unprobed
 // feed is no longer assumed alive. Old caches must not be trusted.
 const STATE_VERSION = 3;
-const DEAD_RECHECK_MS = 15 * 60 * 1000;
 
 const EMPTY_STATE = () => ({
   version: STATE_VERSION,
@@ -219,28 +220,19 @@ export function connectionLimit(portal) {
  * A 401/429 means "busy", so it is recorded as unknown, never as dead.
  */
 export async function probePortal(portal, hits, previousAlive) {
-  // Never inherit `alive: true` from an older scan: only the feeds probed in
-  // this pass are verified. A recent dead result is reused briefly, then
-  // re-probed; everything else is unknown. This also avoids the old v1 cache
-  // (which stored 401 as dead) hiding a feed forever.
+  // Never invent a new detailed pass from an older scan. Recent health and its
+  // lightweight recheck history survive feeds that are outside this probe budget.
   const unprobed = (h) => {
     const previous = previousAlive.get(h.url);
-    if (!previous) return { alive: null, probedAt: null, detail: null };
-    const freshDead = previous.alive === false
-      && previous.probedAt
-      && Date.now() - previous.probedAt < DEAD_RECHECK_MS;
-    if (freshDead) {
-      return { alive: false, probedAt: previous.probedAt, detail: previous.detail };
-    }
-    // Preserve a recent detailed pass (and busy state) across harvests. Only a
-    // later detailed probe should replace it, never an unprobed sibling.
+    if (!previous) return { alive: null, probedAt: null, recheckedAt: null, detail: null };
     return {
       alive: previous.alive ?? null,
       probedAt: previous.probedAt ?? null,
+      recheckedAt: previous.recheckedAt ?? null,
       detail: previous.detail ?? null,
     };
   };
-  if (!CONFIG.probe) return hits.map((h) => ({ ...h, alive: true }));
+  if (!CONFIG.probe) return hits.map((h) => ({ ...h, ...unprobed(h) }));
 
   const maxConnections = connectionLimit(portal);
   const budget = Math.min(hits.length, 2);
@@ -251,9 +243,10 @@ export async function probePortal(portal, hits, previousAlive) {
   for (let i = 0; i < hits.length; i += 1) {
     const hit = hits[i];
     const previous = previousAlive.get(hit.url);
-    if (previous?.alive === true && isRecentlyVerified(previous)) {
-      // Do not re-probe a feed that already has a recent detailed pass.
-      out.push({ ...hit, alive: previous.alive, probedAt: previous.probedAt, detail: previous.detail });
+    if (previous && !isDueForValidation(previous)) {
+      // Fresh detailed passes and dead/busy/unknown cooldowns share one policy
+      // across harvest and rolling auto-feed validation, including lightweight rechecks.
+      out.push({ ...hit, ...unprobed(hit) });
       continue;
     }
     if (busy || probed >= budget) {
@@ -264,31 +257,47 @@ export async function probePortal(portal, hits, previousAlive) {
     probed += 1;
     if (result.state === 'busy') {
       busy = true;
-      const previous = previousAlive.get(hit.url);
       if (previous?.alive === true && isRecentlyVerified(previous)) {
         // A busy account is not evidence that a recent detailed pass died.
-        out.push({ ...hit, alive: previous.alive, probedAt: previous.probedAt, detail: previous.detail });
+        out.push({ ...hit, ...unprobed(hit) });
       } else {
-        out.push({ ...hit, alive: null, probedAt: Date.now(), detail: 'busy' });
+        out.push(applyDetailedResult({
+          ...hit,
+          recheckedAt: previous?.recheckedAt ?? hit.recheckedAt ?? null,
+        }, result));
       }
       continue;
     }
-    if (result.state === 'alive') {
-      out.push({ ...hit, alive: true, probedAt: Date.now(), detail: 'ts-ok' });
-      if (maxConnections === 1) {
-        // One feed is enough to certify this account. The rest of the line-up
-        // shares the same slot, so leave it unprobed (unknown) rather than
-        // claiming every channel is alive.
-        for (let j = i + 1; j < hits.length; j += 1) {
-          out.push({ ...hits[j], ...unprobed(hits[j]) });
-        }
-        return out;
+    const checked = applyDetailedResult({
+      ...hit,
+      recheckedAt: previous?.recheckedAt ?? hit.recheckedAt ?? null,
+    }, result);
+    out.push(checked);
+    if (result.state === 'alive' && maxConnections === 1) {
+      // One feed is enough to certify this account. The rest of the line-up
+      // shares the same slot, so leave it unprobed (unknown) rather than
+      // claiming every channel is alive.
+      for (let j = i + 1; j < hits.length; j += 1) {
+        out.push({ ...hits[j], ...unprobed(hits[j]) });
       }
-    } else {
-      out.push({ ...hit, alive: false, probedAt: Date.now(), detail: result.status ? `http-${result.status}` : 'dead' });
+      return out;
     }
   }
   return out;
+}
+
+function currentHealthByUrl() {
+  const previous = new Map();
+  for (const hit of state.hits) {
+    if (!hit?.url) continue;
+    previous.set(hit.url, {
+      alive: hit.alive ?? null,
+      probedAt: Number(hit.probedAt) || 0,
+      recheckedAt: Number(hit.recheckedAt) || 0,
+      detail: hit.detail ?? null,
+    });
+  }
+  return previous;
 }
 
 async function scan() {
@@ -374,51 +383,29 @@ async function scan() {
     let unique = [...byUrl.values()];
     state.stats.channelsScanned = unique.length;
 
-    const previousAlive = new Map();
-    for (const h of state.hits) {
-      if (h?.url) {
-        previousAlive.set(h.url, {
-          alive: h.alive ?? null,
-          probedAt: Number(h.probedAt) || 0,
-          detail: h.detail ?? null,
-        });
-      }
+    // Harvest probing shares the same canonical account queue as rolling
+    // and lightweight auto-feed validation. At most two accounts probe at once.
+    const byAccount = new Map();
+    for (const hit of unique) {
+      const key = canonicalAccountKey(hit);
+      if (!byAccount.has(key)) byAccount.set(key, { portal: hit.portal || {}, hits: [] });
+      byAccount.get(key).hits.push(hit);
     }
-
-    if (CONFIG.probe) {
-      // IPTV portals commonly enforce max_connections=1. Probe one host at a
-      // time, and only a sample per account; opening every feed keeps the only
-      // slot busy and poisons the cache with feeds that answer 401 a minute
-      // later. Different hosts still run in parallel.
-      const hosts = new Map();
-      for (const h of unique) {
-        let host = '?';
-        try { host = new URL(h.url).host; } catch { /* keep fallback */ }
-        if (!hosts.has(host)) hosts.set(host, []);
-        hosts.get(host).push(h);
-      }
-      const perHost = await mapLimited(
-        [...hosts.values()],
-        Math.max(1, Math.min(4, CONFIG.probeConcurrency)),
-        async (group) => {
-          const byPortal = new Map();
-          for (const h of group) {
-            const portal = h.portal || {};
-            const key = `${portal.url || ''}|${portal.username || ''}`;
-            if (!byPortal.has(key)) byPortal.set(key, { portal, hits: [] });
-            byPortal.get(key).hits.push(h);
-          }
-          const probed = [];
-          for (const { portal, hits } of byPortal.values()) {
-            probed.push(...await probePortal(portal, hits, previousAlive));
-          }
-          return probed;
-        },
-      );
-      unique = perHost.flat();
-    } else {
-      unique = unique.map((h) => ({ ...h, alive: true }));
-    }
+    const perAccount = await Promise.all([...byAccount.entries()].map(([key, group]) => (
+      scheduleProbe(key, async () => {
+        // Another path may finish while this account waits. Read health only
+        // when execution starts so a fresh pass or recheck is not overwritten.
+        const probed = await probePortal(group.portal, group.hits, currentHealthByUrl());
+        // Publish these exact objects before releasing the account slot. Rolling
+        // or recheck work can then update them while sibling accounts finish;
+        // the final array assignment below retains those same object references.
+        const currentByUrl = new Map(state.hits.map((hit) => [hit.url, hit]));
+        for (const hit of probed) currentByUrl.set(hit.url, hit);
+        state.hits = [...currentByUrl.values()];
+        return probed;
+      })
+    )));
+    unique = perAccount.flat();
 
     state.hits = unique;
     state.stats.hitsFound = unique.length;

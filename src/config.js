@@ -8,11 +8,6 @@ const DEFAULTS = {
   // ── Sources ──
   autoDiscover: true,   // use the public VyseTV Cloud Vault catalog
   redditCatalog: false, // also scrape Reddit IPTV posts (slower, optional)
-  xtreamUrl: '',        // optional user-owned Xtream portal
-  xtreamUser: '',
-  xtreamPass: '',
-  m3uUrl: '',           // optional user M3U playlist
-  xmltvUrl: '',         // optional XMLTV guide for the M3U playlist
 
   // ── Matching ──
   englishOnly: true,    // prefer English feeds
@@ -59,8 +54,8 @@ export function parseConfig(raw) {
   cfg.pastHours = Math.max(0, Math.min(72, cfg.pastHours));
   cfg.aheadDays = Math.max(1, Math.min(30, cfg.aheadDays));
 
-  // A config that turns auto-discovery off must supply at least one source.
-  if (!cfg.autoDiscover && !cfg.xtreamUrl && !cfg.m3uUrl) return null;
+  // Auto-discovery is the only supported source of candidates.
+  if (!cfg.autoDiscover) return null;
   return cfg;
 }
 
