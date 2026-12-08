@@ -1818,14 +1818,14 @@ await test('analytics renderer: footer aligns first baselines and groups metadat
   assert.doesNotMatch(footerRule, /justify-content:\s*space-between/);
   assert.match(navRule, /margin-left:\s*auto/);
 });
-await test('release: package metadata and server agree on v0.7.1', () => {
+await test('release: package metadata and server agree on v0.7.2', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
   const server = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
-  assert.equal(pkg.version, '0.7.1');
-  assert.equal(lock.version, '0.7.1');
-  assert.equal(lock.packages[''].version, '0.7.1');
-  assert.match(server, /const VERSION = '0\.7\.1';/);
+  assert.equal(pkg.version, '0.7.2');
+  assert.equal(lock.version, '0.7.2');
+  assert.equal(lock.packages[''].version, '0.7.2');
+  assert.match(server, /const VERSION = '0\.7\.2';/);
 });
 
 // ── unit: catalog parsing ──
@@ -2396,11 +2396,10 @@ await test('all channels: exact auto URL union without a session', async () => {
   try {
     await waitForStatus(origin, (s) => s.hits === hits.length, 10000);
     const man = await (await fetch(`${base}/manifest.json`)).json();
-    assert.equal(man.catalogs.length, 4);
-    for (const type of ['movie', 'tv']) {
-      assert.ok(man.catalogs.some((x) => x.type === type && x.id === 'f1' && x.name === 'F1 Sessions'));
-      assert.ok(man.catalogs.some((x) => x.type === type && x.id === 'f1-channels' && x.name === 'F1 Channels'));
-    }
+    assert.equal(man.catalogs.length, 2);
+    assert.ok(man.catalogs.every((x) => x.type === 'tv'), 'only TV catalogs are advertised');
+    assert.ok(man.catalogs.some((x) => x.id === 'f1' && x.name === 'F1 Sessions'));
+    assert.ok(man.catalogs.some((x) => x.id === 'f1-channels' && x.name === 'F1 Channels'));
     assert.ok(!man.catalogs.some((x) => x.id === 'f1-live'), 'legacy F1 Live declaration must be removed');
 
     const catalogMetas = {};
@@ -2569,12 +2568,11 @@ await test('end-to-end: auto-only manifest → catalog → meta → stream', asy
       'configured manifests must not carry a root-level checker flag');
     assert.equal(man.behaviorHints.configurationRequired, undefined,
       'configured manifests must let Stremio install, as NexoTV does');
-    assert.deepEqual(man.types, ['movie', 'tv']);
-    assert.equal(man.catalogs.length, 4);
-    assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1'));
-    assert.ok(man.catalogs.some((x) => x.type === 'tv' && x.id === 'f1'));
-    assert.ok(man.catalogs.some((x) => x.type === 'movie' && x.id === 'f1-channels' && x.name === 'F1 Channels'));
-    assert.ok(man.catalogs.some((x) => x.type === 'tv' && x.id === 'f1-channels' && x.name === 'F1 Channels'));
+    assert.deepEqual(man.types, ['tv']);
+    assert.equal(man.catalogs.length, 2);
+    assert.ok(man.catalogs.every((x) => x.type === 'tv'));
+    assert.ok(man.catalogs.some((x) => x.id === 'f1'));
+    assert.ok(man.catalogs.some((x) => x.id === 'f1-channels' && x.name === 'F1 Channels'));
     assert.ok(!man.catalogs.some((x) => x.id === 'f1-live'));
 
     // The addon logo is the high-resolution F1 wordmark served by this addon.

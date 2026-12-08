@@ -36,7 +36,7 @@ const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 const ANALYTICS_TOKEN = process.env.F1_ANALYTICS_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.7.1';
+const VERSION = '0.7.2';
 const HARVEST_REFRESH_CLIENT = readFileSync(new URL('./client/harvest-refresh.js', import.meta.url), 'utf8');
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is
@@ -88,11 +88,10 @@ function logoUrl(base) {
   return `${base}${LOGO_PATH}`;
 }
 
-// The same sessions are exposed as `movie` items (shows up in Stremio's
-// Discover tab and in AIOStreams' normal stream pipeline) and as `tv`
-// channels (Stremio's Live TV section). Clients that only understand one of
-// the two still get a working addon.
-const TYPES = ['movie', 'tv'];
+// Stremio sees only TV catalogs. Direct movie routes remain available for
+// compatibility with previously generated links, but are not advertised.
+const TYPES = ['tv'];
+const ROUTE_TYPES = ['movie', 'tv'];
 
 const app = new Hono();
 app.use('/*', cors());
@@ -213,8 +212,6 @@ function manifest(base = '', configured = false) {
     resources: ['catalog', 'meta', 'stream'],
     idPrefixes: ['f1es'],
     catalogs: [
-      { type: 'movie', id: 'f1', name: 'F1 Sessions', extra: search },
-      { type: 'movie', id: 'f1-channels', name: 'F1 Channels' },
       { type: 'tv', id: 'f1', name: 'F1 Sessions', extra: search },
       { type: 'tv', id: 'f1-channels', name: 'F1 Channels' },
     ],
@@ -324,7 +321,7 @@ function pathParam(c, name) {
 
 function routeType(c) {
   const t = String(c.req.param('type') ?? '').toLowerCase();
-  return TYPES.includes(t) ? t : null;
+  return ROUTE_TYPES.includes(t) ? t : null;
 }
 
 // Extra catalog properties arrive as one path segment, e.g. `search=abu%20dhabi`

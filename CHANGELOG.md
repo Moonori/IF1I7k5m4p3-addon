@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.2] - 2026-12-08
+
+### Changed
+- Manifests now advertise TV catalogs only. Direct movie URLs remain available for previously generated links but are not advertised.
+- Documentation now uses neutral search-engine and link-discovery wording.
+
+### Added
+- Content and DMCA guidance directing notices to the relevant stream hosts and clarifying user responsibility for sources, provider terms, and local law.
+
 ## [0.7.1] - 2026-12-08
 
 ### Added

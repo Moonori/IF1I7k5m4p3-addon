@@ -1,10 +1,10 @@
 # F1 Live
 
-A Stremio addon that discovers live Formula 1 streams automatically. It scans a
-public catalog of IPTV portals, keeps the F1 channels, verifies they are alive,
-and exposes each Grand Prix as two catalog items: a curated stream list and an
-All Sources list. A separate F1 Channels catalog provides one session-independent
-item containing the same complete auto-discovered channel union.
+A Stremio addon that acts as a search engine for live F1 links. It scrapes
+public source catalogs, finds candidate links, checks whether they respond, and
+exposes each Grand Prix as two catalog items: a curated list and an All Sources
+list. A separate F1 Channels catalog provides one session-independent item
+containing the same complete auto-discovered link union.
 
 Works with Stremio (Desktop, Web and the Live TV section), Nuvio, and
 AIOStreams.
@@ -31,11 +31,11 @@ flag. Existing bare-link installs should reinstall with a generated link.
 | `/<config>/configure` | Setup page pre-filled from an encoded config |
 | `/manifest.json` | Bare manifest; requires configuration for status monitoring |
 | `/<config>/manifest.json` | Installable manifest without the configuration requirement |
-| `/<config>/catalog/{movie,tv}/f1.json` | F1 Sessions Grand Prix catalog |
-| `/<config>/catalog/{movie,tv}/f1-channels.json` | F1 Channels catalog with one static `F1 - All Channels` item |
-| `/<config>/catalog/{movie,tv}/f1-live.json` | Legacy removed F1 Live & Upcoming catalog; always returns `metas: []` |
-| `/<config>/meta/{movie,tv}/<id>.json` | Grand Prix details, or static All Channels details for `f1esall-channels` |
-| `/<config>/stream/{movie,tv}/<id>.json` | Stream list for a Grand Prix or All Channels |
+| `/<config>/catalog/tv/f1.json` | F1 Sessions Grand Prix catalog |
+| `/<config>/catalog/tv/f1-channels.json` | F1 Channels catalog with one static `F1 - All Channels` item |
+| `/<config>/catalog/tv/f1-live.json` | Legacy removed F1 Live & Upcoming catalog; always returns `metas: []` |
+| `/<config>/meta/tv/<id>.json` | Grand Prix details, or static All Channels details for `f1esall-channels` |
+| `/<config>/stream/tv/<id>.json` | Stream list for a Grand Prix or All Channels |
 | `/status` | Harvester status JSON (`?refresh=1` also forces a scan) |
 | `/admin/refresh?token=<F1_ADMIN_TOKEN>` | Admin: force a harvest now (requires `F1_ADMIN_TOKEN`) |
 | `/analytics?token=<F1_ANALYTICS_TOKEN>` | Read-only usage dashboard (30-day window, `?days=7\|30\|90`) |
@@ -56,18 +56,19 @@ Prix All Sources list and includes every Plain GP URL. It does not require an
 ESPN session or the configured F1 Sessions window. An empty harvest returns only
 Stream Stats and Playback Tip.
 
-The manifest exposes exactly F1 Sessions and F1 Channels for both `movie` and
-`tv`; the old F1 Live & Upcoming declarations are removed and their legacy
-catalog URLs return empty lists. Auto-discovery is the only source model:
-user-supplied M3U, XMLTV, and Xtream feeds are not used. Both content types share
-the same item IDs, so the addon works in clients that understand only one.
+The manifest exposes exactly two TV catalogs: F1 Sessions and F1 Channels. Movie
+is not an advertised type. Direct movie URLs remain available for compatibility
+with previously generated links but are not included in the manifest. The old F1
+Live & Upcoming declarations are removed and their legacy catalog URLs return
+empty lists. Automatic link discovery is the only source model; user-supplied
+source backends are not used.
 
 ## How it works
 
-1. A catalog of public Xtream portals is fetched (Cloud Vault CSV, optional
+1. Source metadata is fetched from public catalogs (Cloud Vault CSV, optional
    Reddit sources, or `F1_CATALOG_FILE` / `F1_CATALOG_URL` overrides).
-2. Portals are verified and their live channel lists are scanned for F1 feeds.
-3. Feeds are probed for liveness; EPG data is used to confirm the right session.
+2. Candidate links are collected and filtered for F1 channels.
+3. Links are checked for liveness; EPG data is used to confirm the right session.
 4. Results are cached on disk and refreshed in the background. Client stream
    requests are answered cache-only, so a scan never blocks playback.
 5. Every 5 minutes, a rolling validator checks the next small batch of unknown
@@ -90,8 +91,8 @@ depending on the item you open. Each real stream sends `name` (the cleaned
 channel), `description` (language · quality · LIVE/schedule · guide), and
 `behaviorHints.notWebReady` so Stremio uses its streaming-player path. It never
 sends `title` — Stremio aliases `title` to `description`, and sending both makes
-it drop the whole list. Auto-discovered TS feeds use the portal's direct HLS
-(`.m3u8`) URL for playback.
+it drop the whole list. Auto-discovered TS feeds use the source host's direct
+HLS (`.m3u8`) URL for playback.
 Every playable feed is prefixed `1.`, `2.`, through `N.` in display order, so
 rows stay distinguishable even when they share a channel name. Descriptions
 also carry `Source: <short-domain>` and health markers: `(✅ N mins ago)` for
@@ -101,10 +102,10 @@ valid for 15 minutes and never substitutes for detailed verification in plain
 Verified Only. F1 Sessions TV metas are live channels with scheduled programme
 data; F1 Channels TV metas are live channels without scheduled-videos metadata.
 
-Streams point directly at the portal: the addon never relays video bytes, so
-playback does not consume the addon host's bandwidth. The trade-off is that the
-client must be able to reach the portal itself and handle its user-agent,
-Referer and HTTP/HTTPS requirements.
+Streams point directly at third-party hosts: the addon never relays video bytes,
+so playback does not consume the addon host's bandwidth. The trade-off is that
+the client must be able to reach the stream host itself and handle its
+user-agent, Referer and HTTP/HTTPS requirements.
 
 ## Configuration
 
@@ -194,13 +195,23 @@ deleted on the next BeamUp rebuild.
 ## Security notes
 
 - The harvest cache is encrypted at rest with a key derived from `F1_SECRET`;
-  portal credentials never appear in `harvest.json` as plaintext.
+  source credentials never appear in `harvest.json` as plaintext.
 - `F1_SECRET_FILE` must resolve inside the working directory.
 - `/debug` and the request log redact the `/<config>/` segment (it can contain
-  portal credentials) and any `token=` query value.
+  source credentials) and any `token=` query value.
 
 ## Tests
 
 ```bash
 npm test
 ```
+
+## Content and DMCA
+
+This project is a search engine and link-discovery tool. It does not provide,
+host, or distribute any content, and it does not relay video. All media remains
+on third-party stream hosts. Any DMCA or content-removal notices should be sent
+to the relevant stream host, not to this project.
+
+You are responsible for the sources you add and for following your provider's
+terms and the law where you live.
