@@ -3,6 +3,7 @@
 // HLS. A 200 playlist alone is never enough.
 
 export const VERIFIED_TTL_MS = 30 * 60 * 1000;
+export const REVERIFY_AFTER_MS = 25 * 60 * 1000;
 export const RECHECK_TTL_MS = 15 * 60 * 1000;
 
 /** A feed counts as Verified Only for 30 minutes after a detailed pass. */
@@ -42,14 +43,21 @@ const DEAD_RETRY_MS = 15 * 60 * 1000;
 const BUSY_RETRY_MS = 5 * 60 * 1000;
 const UNKNOWN_RETRY_MS = 60 * 1000;
 
+/** The next time a feed may receive detailed validation. */
+export function nextValidationAt(hit, now = Date.now()) {
+  const probedAt = Number(hit?.probedAt) || 0;
+  const checkedAt = Math.max(probedAt, Number(hit?.recheckedAt) || 0);
+  // Refresh healthy passes before their separate 30-minute Verified Only TTL.
+  if (hit?.alive === true && probedAt) return probedAt + REVERIFY_AFTER_MS;
+  if (hit?.alive === false && checkedAt) return checkedAt + DEAD_RETRY_MS;
+  if (isBusyHealth(hit) && checkedAt) return checkedAt + BUSY_RETRY_MS;
+  if (hit?.alive === null && hit.detail && checkedAt) return checkedAt + UNKNOWN_RETRY_MS;
+  return now;
+}
+
 /** Shared detailed retry policy for harvest and rolling auto-feed validation, honoring lightweight rechecks. */
 export function isDueForValidation(hit, now = Date.now()) {
-  if (isRecentlyVerified(hit, now)) return false;
-  const checkedAt = Math.max(Number(hit.probedAt) || 0, Number(hit.recheckedAt) || 0);
-  if (hit.alive === false && checkedAt && now - checkedAt < DEAD_RETRY_MS) return false;
-  if (isBusyHealth(hit) && checkedAt && now - checkedAt < BUSY_RETRY_MS) return false;
-  if (hit.alive === null && hit.detail && checkedAt && now - checkedAt < UNKNOWN_RETRY_MS) return false;
-  return true;
+  return nextValidationAt(hit, now) <= now;
 }
 
 function httpResult(state, status, detail = null) {

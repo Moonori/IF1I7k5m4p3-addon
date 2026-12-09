@@ -36,7 +36,7 @@ const ADMIN_TOKEN = process.env.F1_ADMIN_TOKEN || '';
 const ANALYTICS_TOKEN = process.env.F1_ANALYTICS_TOKEN || '';
 
 const ADDON_ID = 'community.f1live.zai';
-const VERSION = '0.7.2';
+const VERSION = '0.8.0';
 const HARVEST_REFRESH_CLIENT = readFileSync(new URL('./client/harvest-refresh.js', import.meta.url), 'utf8');
 
 // Absolute URLs (manifest icon, meta logo) need the public origin. It is

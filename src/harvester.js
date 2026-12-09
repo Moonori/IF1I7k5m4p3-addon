@@ -16,9 +16,12 @@ import {
   isF1Channel, channelPriority, languageOf, tagsOf, mapLimited,
 } from './matching.js';
 import {
-  applyDetailedResult, isDueForValidation, isRecentlyVerified, probeFeed,
+  applyDetailedResult, isDueForValidation, isRecentlyVerified, nextValidationAt, probeFeed,
 } from './playback-health.js';
-import { canonicalAccountKey, scheduleProbe } from './probe-scheduler.js';
+import {
+  canonicalAccountKey, runAccountProbe, scheduleProbe, schedulerStats,
+} from './probe-scheduler.js';
+import { getProbeTelemetry } from './probe-telemetry.js';
 
 function intEnv(name, fallback) {
   const n = Number(process.env[name]);
@@ -253,7 +256,9 @@ export async function probePortal(portal, hits, previousAlive) {
       out.push({ ...hit, ...unprobed(hit) });
       continue;
     }
-    const result = await probeFeed(hit);
+    const result = await runAccountProbe(
+      canonicalAccountKey(hit), 'detailed', () => probeFeed(hit),
+    );
     probed += 1;
     if (result.state === 'busy') {
       busy = true;
@@ -474,6 +479,9 @@ export function getAliveHits() {
 
 export function getStatus() {
   const alive = state.hits.filter((h) => h.alive);
+  const dueHits = state.hits.filter((hit) => isDueForValidation(hit)).length;
+  const dueTimes = state.hits.map((hit) => nextValidationAt(hit));
+  const nextDueAt = dueTimes.length ? Math.min(...dueTimes) : null;
   return {
     running: state.running,
     updatedAt: state.updatedAt,
@@ -484,6 +492,12 @@ export function getStatus() {
     hits: state.hits.length,
     aliveHits: alive.length,
     lastError: state.lastError,
+    validation: {
+      ...getProbeTelemetry(),
+      scheduler: schedulerStats(),
+      dueHits,
+      nextDueAt,
+    },
     config: {
       targetPortals: CONFIG.targetPortals,
       maxVerify: CONFIG.maxVerify,

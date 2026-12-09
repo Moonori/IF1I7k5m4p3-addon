@@ -1,6 +1,6 @@
 {
   "name": "IF1I7k5m4p3-addon",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Stremio addon that searches public sources for live Formula 1 stream links.",
   "type": "module",
   "main": "src/server.js",

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0] - 2026-12-09
+
+### Added
+- Detailed playback passes now become eligible for refresh after 25 minutes, before their unchanged 30-minute Verified Only validity expires.
+- Rolling validation continuously drains currently due batches and sleeps until the next eligibility timestamp.
+- A shared five-minute account-wide busy cooldown covers harvest, rolling validation, and lightweight rechecks while retaining queued work.
+- `/status.validation` exposes aggregate probe timings, result counts, rolling state, due-feed counts, and scheduler queue depth without account credentials.
+
+### Changed
+- Lightweight timeouts and other transport failures are treated as inconclusive instead of confirmed dead; explicit HTTP and media failures retain their existing handling.
+- The auto-only contract test uses a deterministic ESPN schedule fixture rather than depending on a live 72-hour session window.
+
 ## [0.7.2] - 2026-12-08
 
 ### Changed

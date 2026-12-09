@@ -36,7 +36,7 @@ flag. Existing bare-link installs should reinstall with a generated link.
 | `/<config>/catalog/tv/f1-live.json` | Legacy removed F1 Live & Upcoming catalog; always returns `metas: []` |
 | `/<config>/meta/tv/<id>.json` | Grand Prix details, or static All Channels details for `f1esall-channels` |
 | `/<config>/stream/tv/<id>.json` | Stream list for a Grand Prix or All Channels |
-| `/status` | Harvester status JSON (`?refresh=1` also forces a scan) |
+| `/status` | Harvester status JSON, including aggregate `validation` timings and queue metrics (`?refresh=1` also forces a scan) |
 | `/admin/refresh?token=<F1_ADMIN_TOKEN>` | Admin: force a harvest now (requires `F1_ADMIN_TOKEN`) |
 | `/analytics?token=<F1_ANALYTICS_TOKEN>` | Read-only usage dashboard (30-day window, `?days=7\|30\|90`) |
 | `/analytics.json?token=<F1_ANALYTICS_TOKEN>` | Same data as JSON; `Authorization: Bearer` also accepted |
@@ -71,19 +71,27 @@ source backends are not used.
 3. Links are checked for liveness; EPG data is used to confirm the right session.
 4. Results are cached on disk and refreshed in the background. Client stream
    requests are answered cache-only, so a scan never blocks playback.
-5. Every 5 minutes, a rolling validator checks the next small batch of unknown
-   and stale feeds. TS feeds must return MPEG-TS bytes; HLS feeds must return a
-   playlist and a real MPEG-TS segment. Detailed probes validate the exact
-   playback URL. A detailed pass is valid for 30 minutes; dead feeds retry after
+5. Every 5 minutes, a rolling validator drains bounded batches of unknown and
+   stale feeds while runnable work remains, then sleeps until the next feed or
+   account is eligible. TS feeds must return MPEG-TS bytes; HLS feeds must return
+   a playlist and a real MPEG-TS segment. Detailed probes validate the exact
+   playback URL. A healthy pass becomes due for refresh after 25 minutes but
+   remains valid for plain Verified Only for 30 minutes; dead feeds retry after
    15 minutes, busy feeds after 5 minutes, and inconclusive feeds after about 60
    seconds. Retry backoff uses the latest detailed or lightweight check.
 6. Feeds with an earlier detailed pass also get a lightweight non-detailed
    recheck every 15 minutes and once at T-2 minutes before a session starts.
    These use `probeStream` on the original URL and never extend `probedAt` or
-   make a feed eligible for plain Verified Only. A failed recheck removes the
-   feed; a busy one is marked busy. Harvest, rolling validation, and these
-   rechecks share one scheduler: one feed at a time per canonical account and at
-   most two accounts globally.
+   make a feed eligible for plain Verified Only. Explicit media/HTTP failure can
+   remove a feed; a timeout or other transport failure is inconclusive instead,
+   and a busy response marks the account busy. Harvest, rolling validation, and
+   these rechecks share one scheduler: one feed at a time per canonical account,
+   at most two accounts globally, and one account-wide 5-minute cooldown after
+   any busy response. Queued work resumes after that cooldown.
+
+`/status.validation` reports aggregate detailed/lightweight probe counts and
+durations, result-state totals, rolling and next-due state, due-feed counts, and
+scheduler queue depth. It contains no account keys, portal URLs, or credentials.
 
 The stream list starts with non-playable Stream Stats and Playback Tip rows,
 followed by the curated plain list or the uncapped All Sources/All Channels list,

@@ -4,7 +4,9 @@
 import { getHits, saveHarvestState, harvestConfig } from './harvester.js';
 import { probeStream } from './matching.js';
 import { sessionsInWindow } from './espn.js';
-import { canonicalAccountKey, scheduleProbe } from './probe-scheduler.js';
+import {
+  canonicalAccountKey, isAccountBusy, runAccountProbe, scheduleProbe,
+} from './probe-scheduler.js';
 
 const RECHECK_INTERVAL_MS = 15 * 60 * 1000;
 const SESSION_RECHECK_MS = 2 * 60 * 1000;
@@ -100,11 +102,12 @@ async function performRecheck(session, submittedAt) {
   }
   await Promise.all([...groups.entries()].map(([key, candidates]) => scheduleProbe(key, async () => {
     for (const candidate of candidates) {
+      if (isAccountBusy(key)) break;
       if (!currentDetailedPass(candidate)) continue;
       let result;
       try {
         // Lightweight checks deliberately use the original URL, not playbackProbeUrl.
-        result = await probeStream(candidate.url);
+        result = await runAccountProbe(key, 'lightweight', () => probeStream(candidate.url));
       } catch {
         result = { state: 'unknown', status: null };
       }

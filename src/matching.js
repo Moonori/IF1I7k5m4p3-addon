@@ -190,7 +190,7 @@ const PROBE_TIMEOUT = 8000;
  * A portal with `max_connections=1` answers 401/429 while its only slot is in
  * use. That means the account is busy, not that the channel is dead, so the
  * harvester must not poison the cache with those feeds. Returns:
- *   { state: 'alive' | 'dead' | 'busy', status: number | null }
+ *   { state: 'alive' | 'dead' | 'busy' | 'unknown', status: number | null }
  */
 export async function probeStream(url) {
   const ctrl = new AbortController();
@@ -261,7 +261,9 @@ export async function probeStream(url) {
     if (size >= 32 * 1024) return { state: 'alive', status: res.status };
     return { state: 'dead', status: res.status };
   } catch {
-    return { state: 'dead', status: null };
+    // A timeout, reset socket, or aborted connection is inconclusive. Only
+    // explicit HTTP/media evidence may mark a previously working feed dead.
+    return { state: 'unknown', status: null };
   } finally {
     clearTimeout(timer);
     // Abort after cancel too: this destroys the socket instead of leaving the
