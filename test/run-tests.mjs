@@ -2209,14 +2209,14 @@ await test('analytics renderer: footer aligns first baselines and groups metadat
   assert.doesNotMatch(footerRule, /justify-content:\s*space-between/);
   assert.match(navRule, /margin-left:\s*auto/);
 });
-await test('release: package metadata and server agree on v0.9.0', () => {
+await test('release: package metadata and server agree on v0.9.1', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
   const server = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
-  assert.equal(pkg.version, '0.9.0');
-  assert.equal(lock.version, '0.9.0');
-  assert.equal(lock.packages[''].version, '0.9.0');
-  assert.match(server, /const VERSION = '0\.9\.0';/);
+  assert.equal(pkg.version, '0.9.1');
+  assert.equal(lock.version, '0.9.1');
+  assert.equal(lock.packages[''].version, '0.9.1');
+  assert.match(server, /const VERSION = '0\.9\.1';/);
 });
 
 // ── unit: catalog parsing ──
@@ -2422,6 +2422,39 @@ await test('buildStream: observed resolution and audio language override mislead
   );
   assert.match(fallback.description, /HD/);
   assert.doesNotMatch(fallback.description, /×/);
+});
+
+await test('stream pipeline: observed resolution and language survive auto candidate mapping', async () => {
+  const { getHits } = await import('../src/harvester.js');
+  const previous = getHits().slice();
+  const now = Date.now();
+  getHits().splice(0, getHits().length, {
+    id: 'observed', name: 'Sky Sports F1', source: 'auto', alive: true,
+    probedAt: now, detail: 'ts-ok', url: 'http://127.0.0.1:1/live/u/p/1.ts',
+    lang: 'en', quality: '4K', priority: 100,
+    width: 1280, height: 720, languages: ['eng'], defaultLanguage: 'eng',
+    mediaInfoAt: now, resolutionSource: 'ts-h264', languageSource: 'ts-pmt',
+    portal: { url: 'http://127.0.0.1:1', username: 'u', maxConnections: '1' },
+    streamId: 1,
+  });
+  try {
+    const session = {
+      shortName: 'Test GP', raceName: 'Test Grand Prix', circuit: 'Test Circuit',
+      label: 'Race', type: 'Race', start: new Date(now - 3600e3), end: new Date(now + 3600e3),
+    };
+    const streams = await findSessionStreams(
+      { autoDiscover: true, englishOnly: false, probe: false, epg: false, maxStreams: 20, firstRunWaitMs: 0 },
+      session,
+      { fast: true },
+    );
+    const real = streams.find((stream) => stream.url);
+    assert.ok(real, 'expected a playable auto feed');
+    assert.match(real.description, /1280×720/, 'observed width/height must reach stream descriptions');
+    assert.match(real.description, /English/);
+    assert.doesNotMatch(real.description, /4K/);
+  } finally {
+    getHits().splice(0, getHits().length, ...previous);
+  }
 });
 
 await test('buildStream: channel name + detail line, TS marked notWebReady', () => {

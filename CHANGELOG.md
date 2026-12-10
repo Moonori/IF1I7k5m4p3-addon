@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.1] - 2026-12-10
+
+### Fixed
+- Auto candidate mapping now preserves observed resolution, audio language, and metadata provenance through to stream descriptions and ranking.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added
