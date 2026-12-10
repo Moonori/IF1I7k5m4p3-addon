@@ -222,18 +222,30 @@ export function connectionLimit(portal) {
  * enough to certify the account; the rest of its line-up shares the same slot.
  * A 401/429 means "busy", so it is recorded as unknown, never as dead.
  */
+const PRESERVED_MEDIA_FIELDS = [
+  'width', 'height', 'languages', 'defaultLanguage', 'mediaInfoAt',
+  'resolutionSource', 'languageSource', 'lang',
+];
+
+function preserveMediaFields(previous, target) {
+  for (const key of PRESERVED_MEDIA_FIELDS) {
+    if (previous?.[key] !== undefined) target[key] = previous[key];
+  }
+  return target;
+}
+
 export async function probePortal(portal, hits, previousAlive) {
   // Never invent a new detailed pass from an older scan. Recent health and its
   // lightweight recheck history survive feeds that are outside this probe budget.
   const unprobed = (h) => {
     const previous = previousAlive.get(h.url);
     if (!previous) return { alive: null, probedAt: null, recheckedAt: null, detail: null };
-    return {
+    return preserveMediaFields(previous, {
       alive: previous.alive ?? null,
       probedAt: previous.probedAt ?? null,
       recheckedAt: previous.recheckedAt ?? null,
       detail: previous.detail ?? null,
-    };
+    });
   };
   if (!CONFIG.probe) return hits.map((h) => ({ ...h, ...unprobed(h) }));
 
@@ -295,12 +307,12 @@ function currentHealthByUrl() {
   const previous = new Map();
   for (const hit of state.hits) {
     if (!hit?.url) continue;
-    previous.set(hit.url, {
+    previous.set(hit.url, preserveMediaFields(hit, {
       alive: hit.alive ?? null,
       probedAt: Number(hit.probedAt) || 0,
       recheckedAt: Number(hit.recheckedAt) || 0,
       detail: hit.detail ?? null,
-    });
+    }));
   }
   return previous;
 }

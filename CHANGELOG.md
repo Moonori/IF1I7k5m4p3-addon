@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.0] - 2026-12-10
+
+### Added
+- Detailed probes now capture actual H.264 resolution and MPEG-TS audio language, including adaptation-field PES handling and unknown-audio mapping, with HLS metadata and channel labels as fallbacks.
+- Stream descriptions show observed `WIDTH×HEIGHT` and audio language, with ordering by recent detailed verification, recent lightweight verification, resolution, then English preference.
+- Deterministic PAT/PMT/PES and live-feed regression coverage for actual resolution and unknown-language detection.
+
+### Changed
+- The addon ID is now `community.f1live`.
+- Remaining ESPN-dependent tests use deterministic schedule fixtures rather than a live 72-hour session window.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

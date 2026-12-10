@@ -203,6 +203,164 @@ await test('playback health: detailed refresh is due at 25 minutes but verified 
   assert.equal(nextValidationAt(unknown, now), unknown.probedAt + 60e3);
   assert.equal(nextValidationAt({ alive: null, probedAt: null, detail: null }, now), now);
 });
+await test('media metadata: HLS selects the largest resolution and default audio language', async () => {
+  const { parseHlsMetadata, normalizeLanguageCode, languageDisplayName } = await import('../src/media-metadata.js');
+  const parsed = parseHlsMetadata(`#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160
+high.m3u8
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-ara",LANGUAGE="ara"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-eng",LANGUAGE="en-US",DEFAULT=YES
+`);
+  assert.equal(parsed.width, 3840);
+  assert.equal(parsed.height, 2160);
+  assert.deepEqual(parsed.languages, ['ara', 'eng']);
+  assert.equal(parsed.defaultLanguage, 'eng');
+  assert.equal(parsed.resolutionSource, 'hls');
+  assert.equal(parsed.languageSource, 'hls');
+  assert.equal(normalizeLanguageCode('pt-BR'), 'por');
+  assert.equal(normalizeLanguageCode('english'), 'eng');
+  assert.equal(languageDisplayName('eng'), 'English');
+  assert.equal(languageDisplayName('ara'), 'Arabic');
+});
+
+await test('media metadata: TS PMT and H264 SPS expose actual resolution and audio', async () => {
+  const { parseTsMetadata } = await import('../src/media-metadata.js');
+  const parsed = parseTsMetadata(metadataTsSegment());
+  assert.equal(parsed.width, 1920);
+  assert.equal(parsed.height, 1080);
+  assert.deepEqual(parsed.languages, ['eng']);
+  assert.equal(parsed.defaultLanguage, 'eng');
+  assert.equal(parsed.resolutionSource, 'ts-h264');
+  assert.equal(parsed.languageSource, 'ts-pmt');
+});
+
+await test('media metadata: TS adaptation fields and unknown audio codes are handled', async () => {
+  const { parseTsMetadata, languageDisplayName } = await import('../src/media-metadata.js');
+  const { applyDetailedResult } = await import('../src/playback-health.js');
+  const segment = metadataTsSegment();
+  // Replace the PMT's `eng` code with this feed's nonstandard `qae` code.
+  segment[217] = 0x71;
+  segment[218] = 0x61;
+  segment[219] = 0x65;
+  const originalPes = segment.subarray(564, 752);
+  const adapted = Buffer.alloc(188, 0xff);
+  adapted[0] = originalPes[0];
+  adapted[1] = originalPes[1];
+  adapted[2] = originalPes[2];
+  adapted[3] = 0x30; // adaptation field + payload
+  adapted[4] = 7;    // seven adaptation bytes before the PES start code
+  for (let i = 4; i < originalPes.length; i += 1) adapted[i + 8] = originalPes[i];
+  const adaptedSegment = Buffer.concat([
+    segment.subarray(0, 564), adapted, segment.subarray(752),
+  ]);
+  const parsed = parseTsMetadata(adaptedSegment);
+  assert.equal(parsed.width, 1920);
+  assert.equal(parsed.height, 1080);
+  assert.deepEqual(parsed.languages, ['und']);
+  assert.equal(parsed.defaultLanguage, 'und');
+  assert.equal(languageDisplayName('und'), 'Unknown');
+  const feed = applyDetailedResult({}, {
+    state: 'alive', status: 200, detail: 'ts-ok', media: parsed,
+  });
+  assert.equal(feed.lang, 'unknown', 'unknown audio must not inherit an English label');
+});
+
+await test('media metadata: malformed and truncated input returns no evidence', async () => {
+  const { parseHlsMetadata, parseTsMetadata } = await import('../src/media-metadata.js');
+  const hls = parseHlsMetadata('#EXTM3U\n');
+  assert.equal(hls.width, null);
+  assert.equal(hls.height, null);
+  assert.deepEqual(hls.languages, []);
+  const ts = parseTsMetadata(Buffer.from([0x47, 0x00, 0x00]));
+  assert.equal(ts.width, null);
+  assert.equal(ts.height, null);
+  assert.deepEqual(ts.languages, []);
+  assert.doesNotThrow(() => parseTsMetadata(metadataTsSegment().subarray(0, 200)));
+});
+await test('playback health: detailed HLS probes capture TS resolution and language', async () => {
+  const { probePlayback } = await import('../src/playback-health.js');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/master.m3u8') {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n/media.m3u8\n');
+      return;
+    }
+    if (req.url === '/media.m3u8') {
+      res.setHeader('content-type', 'application/x-mpegurl');
+      res.end('#EXTM3U\n#EXTINF:10,\n/segment.ts\n');
+      return;
+    }
+    res.setHeader('content-type', 'video/mp2t');
+    res.end(metadataTsSegment());
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const result = await probePlayback(`${base}/master.m3u8`);
+    assert.equal(result.state, 'alive');
+    assert.equal(result.media.width, 1920);
+    assert.equal(result.media.height, 1080);
+    assert.deepEqual(result.media.languages, ['eng']);
+    assert.equal(result.media.defaultLanguage, 'eng');
+    assert.equal(result.media.resolutionSource, 'ts-h264');
+    assert.equal(result.media.languageSource, 'ts-pmt');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await test('harvest merge: media evidence survives unprobed hits and later failed results', async () => {
+  const { applyDetailedResult } = await import('../src/playback-health.js');
+  const { probePortal } = await import('../src/harvester.js');
+  const now = Date.now();
+  const base = 'http://127.0.0.1:1';
+  const url = `${base}/live/u/p/1.ts`;
+  const evidence = {
+    width: 1920,
+    height: 1080,
+    languages: ['eng'],
+    defaultLanguage: 'eng',
+    mediaInfoAt: now - 60e3,
+    resolutionSource: 'ts-h264',
+    languageSource: 'ts-pmt',
+    lang: 'en',
+  };
+  const feed = {
+    alive: true,
+    probedAt: now - 5 * 60e3,
+    recheckedAt: now - 60e3,
+    detail: 'ts-ok',
+    ...evidence,
+  };
+  applyDetailedResult(feed, { state: 'dead', status: 404, detail: 'http-404' }, now);
+  for (const [key, value] of Object.entries(evidence)) assert.deepEqual(feed[key], value, `lost ${key}`);
+
+  applyDetailedResult(feed, {
+    state: 'alive', status: 200, detail: 'hls-segment-ok',
+    media: {
+      width: 1280, height: 720, languages: ['ara'], defaultLanguage: 'ara',
+      resolutionSource: 'hls', languageSource: 'hls',
+    },
+  }, now + 1000);
+  assert.equal(feed.width, 1280);
+  assert.equal(feed.height, 720);
+  assert.deepEqual(feed.languages, ['ara']);
+  assert.equal(feed.defaultLanguage, 'ara');
+  assert.equal(feed.lang, 'other');
+  assert.equal(feed.mediaInfoAt, now + 1000);
+
+  const previousAlive = new Map([[url, {
+    alive: true, probedAt: now, recheckedAt: now, detail: 'ts-ok', ...evidence,
+  }]]);
+  const out = await probePortal(
+    { url: base, username: 'u', maxConnections: '1' },
+    [{ name: 'Sky Sports F1', source: 'auto', url, alive: null }],
+    previousAlive,
+  );
+  for (const [key, value] of Object.entries(evidence)) assert.deepEqual(out[0][key], value, `unprobed hit lost ${key}`);
+});
 await test('rolling validation: batches, busy states, and serial per-account probes', async () => {
   const harvestFile = path.join(TMP, 'harvest-rolling.json');
   const active = new Map();
@@ -2051,14 +2209,14 @@ await test('analytics renderer: footer aligns first baselines and groups metadat
   assert.doesNotMatch(footerRule, /justify-content:\s*space-between/);
   assert.match(navRule, /margin-left:\s*auto/);
 });
-await test('release: package metadata and server agree on v0.8.0', () => {
+await test('release: package metadata and server agree on v0.9.0', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
   const server = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
-  assert.equal(pkg.version, '0.8.0');
-  assert.equal(lock.version, '0.8.0');
-  assert.equal(lock.packages[''].version, '0.8.0');
-  assert.match(server, /const VERSION = '0\.8\.0';/);
+  assert.equal(pkg.version, '0.9.0');
+  assert.equal(lock.version, '0.9.0');
+  assert.equal(lock.packages[''].version, '0.9.0');
+  assert.match(server, /const VERSION = '0\.9\.0';/);
 });
 
 // ── unit: catalog parsing ──
@@ -2225,6 +2383,47 @@ await test('secret: F1_SECRET_FILE cannot escape the working directory', () => {
 });
 
 // ── unit: stream formatting ──
+await test('stream ranking: detailed then lightweight then resolution then English', async () => {
+  const { createStreamRank } = await import('../src/stream-ranking.js');
+  const now = Date.now();
+  const deep = { alive: true, probedAt: now - 5 * 60e3, score: 0, priority: 0 };
+  const light = { alive: true, probedAt: now - 40 * 60e3, recheckedAt: now - 2 * 60e3, score: 0, priority: 0 };
+  const unknown = { alive: null, probedAt: null, score: 0, priority: 0 };
+  const rank = createStreamRank({ englishOnly: true });
+  assert.ok(rank(deep, light) < 0, 'detailed verification comes first');
+  assert.ok(rank(light, unknown) < 0, 'lightweight verification comes next');
+
+  const highNonEnglish = { ...deep, name: 'Alpha', width: 3840, height: 2160, languages: ['ara'] };
+  const lowEnglish = { ...deep, name: 'Low English', width: 1280, height: 720, languages: ['eng'] };
+  assert.ok(rank(highNonEnglish, lowEnglish) < 0, 'resolution outranks language preference');
+
+  const highEnglish = { ...highNonEnglish, name: 'Zulu', languages: ['eng'] };
+  assert.ok(rank(highEnglish, highNonEnglish) < 0, 'English wins at equal resolution when preferred');
+  const noPreference = createStreamRank({ englishOnly: false });
+  assert.ok(noPreference(highEnglish, highNonEnglish) > 0, 'without a preference the remaining name tie-breaker applies');
+  assert.ok(rank({ ...deep, quality: '4K' }, { ...deep, quality: 'HD' }) < 0, 'quality tags remain a fallback');
+});
+
+await test('buildStream: observed resolution and audio language override misleading tags', async () => {
+  const { resolutionLabel } = await import('../src/format.js');
+  const stream = buildStream({
+    name: 'Sky Sports F1', source: 'auto', url: 'http://example.test/live/u/p/1.ts',
+    width: 1920, height: 1080, languages: ['eng'], defaultLanguage: 'eng',
+    quality: 'SD', alive: true, probedAt: Date.now(),
+  }, { url: 'http://example.test/live/u/p/1.ts', live: true });
+  assert.equal(resolutionLabel({ width: 1920, height: 1080 }), '1920×1080');
+  assert.match(stream.description, /1920×1080/);
+  assert.match(stream.description, /English/);
+  assert.doesNotMatch(stream.description, /SD/);
+
+  const fallback = buildStream(
+    { name: 'Sky Sports F1', source: 'auto', quality: 'HD', english: true },
+    { url: 'http://example.test/2.ts', live: true },
+  );
+  assert.match(fallback.description, /HD/);
+  assert.doesNotMatch(fallback.description, /×/);
+});
+
 await test('buildStream: channel name + detail line, TS marked notWebReady', () => {
   const s = buildStream(
     { name: 'EN: Sky Sports F1 HD', quality: 'FHD', english: true, score: 2 },
@@ -2502,10 +2701,111 @@ await test('all channels: static meta shares artwork and uses live TV behavior',
 });
 
 // ── helpers ──
+function writeUe(bits, value) {
+  const v = value + 1;
+  const width = Math.floor(Math.log2(v)) + 1;
+  for (let i = 0; i < width - 1; i += 1) bits.push(0);
+  for (let i = width - 1; i >= 0; i -= 1) bits.push((v >> i) & 1);
+}
+
+function bitsToBuffer(bits) {
+  const out = Buffer.alloc(Math.ceil(bits.length / 8));
+  bits.forEach((bit, index) => {
+    if (bit) out[Math.floor(index / 8)] |= 1 << (7 - (index % 8));
+  });
+  return out;
+}
+
+function ebspFromRbsp(rbsp) {
+  const out = [];
+  let zeroes = 0;
+  for (const byte of rbsp) {
+    if (zeroes >= 2 && byte <= 3) {
+      out.push(3);
+      zeroes = 0;
+    }
+    out.push(byte);
+    zeroes = byte === 0 ? zeroes + 1 : 0;
+  }
+  return Buffer.from(out);
+}
+
+function sps1080p() {
+  const bits = [];
+  const byte = (value) => { for (let i = 7; i >= 0; i -= 1) bits.push((value >> i) & 1); };
+  byte(66); // baseline profile, which has no high-profile chroma fields
+  byte(0);
+  byte(30);
+  writeUe(bits, 0); // seq_parameter_set_id
+  writeUe(bits, 0); // log2_max_frame_num_minus4
+  writeUe(bits, 0); // pic_order_cnt_type
+  writeUe(bits, 0); // log2_max_pic_order_cnt_lsb_minus4
+  writeUe(bits, 1); // max_num_ref_frames
+  bits.push(0); // gaps_in_frame_num_value_allowed_flag
+  writeUe(bits, 119); // pic_width_in_mbs_minus1: 120 * 16 = 1920
+  writeUe(bits, 67); // pic_height_in_map_units_minus1: 68 * 16 = 1088
+  bits.push(1); // frame_mbs_only_flag
+  bits.push(0); // direct_8x8_inference_flag
+  bits.push(1); // frame_cropping_flag
+  writeUe(bits, 0); // left
+  writeUe(bits, 0); // right
+  writeUe(bits, 0); // top
+  writeUe(bits, 4); // bottom: 1088 - (4 * 2) = 1080
+  bits.push(0); // vui_parameters_present_flag
+  return ebspFromRbsp(bitsToBuffer(bits));
+}
+
+function metadataTsPacket(pid, payload) {
+  const packet = Buffer.alloc(188, 0xff);
+  packet[0] = 0x47;
+  packet[1] = 0x40 | ((pid >> 8) & 0x1f);
+  packet[2] = pid & 0xff;
+  packet[3] = 0x10;
+  Buffer.from(payload).copy(packet, 4);
+  return packet;
+}
+
+function metadataTsSegment() {
+  const pat = metadataTsPacket(0, [
+    0x00, 0x00, 0x00, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00,
+    0x00, 0x01, 0xf0, 0x00,
+  ]);
+  const pmt = metadataTsPacket(0x1000, [
+    0x00, 0x02, 0x00, 0x1d, 0x00, 0x01, 0xc1, 0x00, 0x00,
+    0xe1, 0x00, 0xf0, 0x00,
+    0x1b, 0xe1, 0x01, 0xf0, 0x00,
+    0x0f, 0xe1, 0x02, 0xf0, 0x06,
+    0x0a, 0x04, 0x65, 0x6e, 0x67, 0x00,
+  ]);
+  const pesPayload = [
+    0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x67, ...sps1080p(),
+  ];
+  return Buffer.concat([pat, pmt, metadataTsPacket(0x101, pesPayload)]);
+}
+
 function tsBytes() {
   const buf = Buffer.alloc(564, 0);
   for (let i = 0; i < 564; i += 188) buf[i] = 0x47;
   return buf;
+}
+
+function abuDhabiEspnFixture(now) {
+  const at = (hours) => new Date(now + hours * 3600e3).toISOString();
+  const competition = (id, type, startHour, endHour) => ({
+    id, type: { abbreviation: type }, startDate: at(startHour), endDate: at(endHour),
+  });
+  return { events: [{
+    id: '600057451', uid: 's:2026~e:600057451',
+    name: 'Abu Dhabi Grand Prix', shortName: 'Abu Dhabi GP',
+    circuit: { fullName: 'Yas Marina Circuit', address: { country: 'United Arab Emirates' } },
+    competitions: [
+      competition('401839143', 'FP1', -70, -69),
+      competition('401839144', 'FP2', -50, -49),
+      competition('401839145', 'Qual', -30, -29),
+      competition('401839147', 'Race', -0.5, 2),
+    ],
+  }] };
 }
 
 function spawnServer(env, espnBody = null) {
@@ -2749,21 +3049,7 @@ await test('end-to-end: auto-only manifest → catalog → meta → stream', asy
   const autoBase = `http://127.0.0.1:${FIXTURE_PORT}`;
   const portal = { url: autoBase, username: 'u', password: 'p', maxConnections: '2' };
   const now = Date.now();
-  const at = (hours) => new Date(now + hours * 3600e3).toISOString();
-  const competition = (id, type, startHour, endHour) => ({
-    id, type: { abbreviation: type }, startDate: at(startHour), endDate: at(endHour),
-  });
-  const espnBody = { events: [{
-    id: '600057451', uid: 's:2026~e:600057451',
-    name: 'Abu Dhabi Grand Prix', shortName: 'Abu Dhabi GP',
-    circuit: { fullName: 'Yas Marina Circuit', address: { country: 'United Arab Emirates' } },
-    competitions: [
-      competition('401839143', 'FP1', -70, -69),
-      competition('401839144', 'FP2', -50, -49),
-      competition('401839145', 'Qual', -30, -29),
-      competition('401839147', 'Race', -0.5, 2),
-    ],
-  }] };
+  const espnBody = abuDhabiEspnFixture(now);
   const hit = (id, name, streamId, lang, quality) => ({
     id,
     name,
@@ -3150,7 +3436,7 @@ await test('end-to-end: auto discovery → harvest → direct English F1 stream'
     F1_MAX_PER_PORTAL: '10',
     F1_REFRESH_MS: '600000',
     F1_AUTO_START: '1',
-  });
+  }, abuDhabiEspnFixture(Date.now()));
   try {
     const base = `http://127.0.0.1:${AUTO_PORT}`;
     const status = await waitForStatus(base, (s) => s.hits > 0, 30000);
@@ -3621,7 +3907,7 @@ await test('auto discovery: single-slot portals stay serialized while rolling dr
     F1_MAX_PER_PORTAL: '10',
     F1_REFRESH_MS: '600000',
     F1_AUTO_START: '1',
-  });
+  }, abuDhabiEspnFixture(Date.now()));
   try {
     const base = `http://127.0.0.1:${DIVERSITY_PORT}`;
     const harvest = await waitForStatus(base, (s) => s.hits >= 6 && s.aliveHits >= 5, 30000);

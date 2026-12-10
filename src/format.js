@@ -7,6 +7,7 @@
 
 import { tagsOf } from './matching.js';
 import { isBusyHealth, isRecentlyRechecked, isRecentlyVerified } from './playback-health.js';
+import { languageDisplayName } from './media-metadata.js';
 
 // TorBox referral link. Used by the configure page promo/counters and by the
 // non-playable status stream that opens it in a browser.
@@ -129,7 +130,21 @@ export function qualityLabel(quality) {
   return { '4K': '4K', FHD: '1080p', HD: 'HD', SD: 'SD' }[quality] ?? null;
 }
 
+export function resolutionLabel(feed) {
+  const width = Number(feed?.width);
+  const height = Number(feed?.height);
+  if (width > 0 && height > 0) return `${width}×${height}`;
+  return qualityLabel(feed?.quality);
+}
+
 export function languageName(feed) {
+  if (Array.isArray(feed?.languages) && feed.languages.length) {
+    const code = feed.languages.includes('eng')
+      ? 'eng'
+      : feed.defaultLanguage ?? feed.languages[0];
+    const observed = languageDisplayName(code);
+    if (observed) return observed;
+  }
   if (feed.english) return 'English';
   const tag = String(feed.langTag || tagsOf(feed.name).lang || '').toUpperCase();
   if (LANG_NAMES[tag]) return LANG_NAMES[tag];
@@ -176,7 +191,7 @@ export function sourceDomain(url) {
 export function buildStream(feed, { url, live = false, session = null } = {}) {
   const name = displayName(feed.name);
   const firstLine = [];
-  const quality = qualityLabel(feed.quality);
+  const quality = resolutionLabel(feed);
   if (quality) firstLine.push(quality);
   const lang = languageName(feed);
   if (lang) firstLine.push(lang);

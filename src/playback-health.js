@@ -2,6 +2,8 @@
 // evidence: valid MPEG-TS packets for TS, or a playlist and a real segment for
 // HLS. A 200 playlist alone is never enough.
 
+import { parseHlsMetadata, parseTsMetadata } from './media-metadata.js';
+
 export const VERIFIED_TTL_MS = 30 * 60 * 1000;
 export const REVERIFY_AFTER_MS = 25 * 60 * 1000;
 export const RECHECK_TTL_MS = 15 * 60 * 1000;
@@ -36,6 +38,20 @@ export function applyDetailedResult(feed, result, now = Date.now()) {
   feed.alive = result?.state === 'alive' ? true : result?.state === 'dead' ? false : null;
   feed.probedAt = now;
   feed.detail = result?.detail ?? (result?.state === 'busy' ? 'busy' : 'unknown');
+  const media = result?.media;
+  if (media) {
+    for (const key of ['width', 'height', 'defaultLanguage', 'resolutionSource', 'languageSource']) {
+      if (media[key] !== undefined && media[key] !== null) feed[key] = media[key];
+    }
+    if (Array.isArray(media.languages) && media.languages.length) {
+      feed.languages = [...media.languages];
+      const hasKnownNonEnglish = media.languages.some((code) => code !== 'und' && code !== 'eng');
+      feed.lang = media.languages.includes('eng') ? 'en' : hasKnownNonEnglish ? 'other' : 'unknown';
+      feed.defaultLanguage = media.defaultLanguage ?? media.languages[0];
+    }
+    const hasEvidence = media.width || media.height || media.languages?.length || media.defaultLanguage;
+    if (hasEvidence) feed.mediaInfoAt = now;
+  }
   return feed;
 }
 
@@ -72,6 +88,30 @@ function requestHeaders() {
   };
 }
 
+function mergeHlsMetadata(base, extra) {
+  return {
+    width: extra.width ?? base.width,
+    height: extra.height ?? base.height,
+    languages: [...new Set([...base.languages, ...extra.languages])],
+    defaultLanguage: extra.defaultLanguage ?? base.defaultLanguage,
+    resolutionSource: extra.resolutionSource ?? base.resolutionSource,
+    languageSource: extra.languageSource ?? base.languageSource,
+  };
+}
+
+function withMedia(result, hlsMedia, tsMedia) {
+  const media = {
+    width: tsMedia.width ?? hlsMedia.width,
+    height: tsMedia.height ?? hlsMedia.height,
+    languages: tsMedia.languages.length ? tsMedia.languages : hlsMedia.languages,
+    defaultLanguage: tsMedia.defaultLanguage ?? hlsMedia.defaultLanguage,
+    resolutionSource: tsMedia.resolutionSource ?? hlsMedia.resolutionSource,
+    languageSource: tsMedia.languageSource ?? hlsMedia.languageSource,
+  };
+  if (!media.width && !media.height && !media.languages.length) return result;
+  return { ...result, media };
+}
+
 async function probeHls(url) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
@@ -99,6 +139,7 @@ async function probeHls(url) {
 
     let current = await fetchPlaylist(url);
     if (current.state) return current;
+    let hlsMedia = parseHlsMetadata(current.text);
 
     // One bounded master -> media step. Resolve each playlist against the final
     // response URL so redirects and relative variant paths work.
@@ -109,6 +150,7 @@ async function probeHls(url) {
       if (!variant) return { state: 'unknown', status: current.status, detail: 'bad-playlist' };
       current = await fetchPlaylist(new URL(variant, current.url).href);
       if (current.state) return current;
+      hlsMedia = mergeHlsMetadata(hlsMedia, parseHlsMetadata(current.text));
     }
 
     if (!current.text.includes('#EXTM3U')) {
@@ -133,7 +175,7 @@ async function probeHls(url) {
     const chunks = [];
     let size = 0;
     try {
-      while (size < 16 * 1024) {
+      while (size < 64 * 1024) {
         const { done, value } = await reader.read();
         if (done) break;
         chunks.push(value);
@@ -147,8 +189,11 @@ async function probeHls(url) {
       if (buf[i] !== 0x47) break;
       sync += 1;
     }
-    if (sync >= 3) return { state: 'alive', status: segment.status, detail: 'hls-segment-ok' };
-    return { state: 'unknown', status: segment.status, detail: 'bad-segment' };
+    const tsMedia = parseTsMetadata(buf);
+    if (sync >= 3) {
+      return withMedia({ state: 'alive', status: segment.status, detail: 'hls-segment-ok' }, hlsMedia, tsMedia);
+    }
+    return withMedia({ state: 'unknown', status: segment.status, detail: 'bad-segment' }, hlsMedia, tsMedia);
   } catch {
     return { state: 'unknown', status: null, detail: 'timeout' };
   } finally {
@@ -191,8 +236,11 @@ async function probeDetailedTs(url) {
       if (buf[i] !== 0x47) break;
       sync += 1;
     }
-    if (sync >= 3) return { state: 'alive', status: res.status, detail: 'ts-ok' };
-    return { state: 'unknown', status: res.status, detail: 'bad-ts' };
+    const tsMedia = parseTsMetadata(buf);
+    if (sync >= 3) {
+      return withMedia({ state: 'alive', status: res.status, detail: 'ts-ok' }, parseHlsMetadata(''), tsMedia);
+    }
+    return withMedia({ state: 'unknown', status: res.status, detail: 'bad-ts' }, parseHlsMetadata(''), tsMedia);
   } catch {
     return { state: 'unknown', status: null, detail: 'timeout' };
   } finally {

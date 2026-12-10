@@ -6,10 +6,11 @@ import { shortEpg as portalShortEpg } from './portals.js';
 import { getHits, ensureFresh, waitForHits, getStatus } from './harvester.js';
 import {
   matchesKeywords, epgScore, languageOf, mapLimited, tagsOf,
-  qualityRank, channelPriority, F1_KEYWORDS, F1_EXCLUDE,
+  channelPriority, F1_KEYWORDS, F1_EXCLUDE,
 } from './matching.js';
 import { sessionGuideTokens } from './espn.js';
 import { isRecentlyVerified } from './playback-health.js';
+import { createStreamRank } from './stream-ranking.js';
 import {
   buildStream, channelKey, buildStatusStream, buildVlcStream, numberStreams,
 } from './format.js';
@@ -109,14 +110,7 @@ async function findRealSessionStreams(cfg, session, { fast = true, allSources = 
   // minutes. All Sources remains the backup superset with health indicators.
   if (!allSources) chosen = chosen.filter((c) => isRecentlyVerified(c));
 
-  const aliveRank = (c) => (isRecentlyVerified(c) ? 2 : c.alive === false ? 0 : 1);
-  const rank = (a, b) =>
-    (aliveRank(b) - aliveRank(a))
-    || (b.score - a.score)
-    || (Number(b.english) - Number(a.english))
-    || (qualityRank(b.quality) - qualityRank(a.quality))
-    || (b.priority - a.priority)
-    || a.name.localeCompare(b.name);
+  const rank = createStreamRank(cfg);
   chosen.sort(rank);
 
   const now = Date.now();

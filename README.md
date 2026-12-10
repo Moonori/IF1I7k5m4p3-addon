@@ -101,6 +101,15 @@ channel), `description` (language · quality · LIVE/schedule · guide), and
 sends `title` — Stremio aliases `title` to `description`, and sending both makes
 it drop the whole list. Auto-discovered TS feeds use the source host's direct
 HLS (`.m3u8`) URL for playback.
+
+Detailed probes also inspect the downloaded media: H.264 SPS supplies actual
+width and height, while MPEG-TS audio descriptors or HLS audio tags supply track
+language. Descriptions show exact `WIDTH×HEIGHT` and observed audio language
+when available, with HLS metadata and channel-name tags as fallbacks. Streams
+are ordered by recent detailed verification, recent lightweight verification,
+resolution, then English preference before EPG/channel tie-breakers. Audio
+language describes the track metadata, not speech recognition.
+
 Every playable feed is prefixed `1.`, `2.`, through `N.` in display order, so
 rows stay distinguishable even when they share a channel name. Descriptions
 also carry `Source: <short-domain>` and health markers: `(✅ N mins ago)` for
